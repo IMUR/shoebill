@@ -157,16 +157,7 @@ async fn worker_check(cfg: &Config, r: &mut Report) {
         Err(e) => return r.fail("worker", format!("{e:#}")),
     };
     let started = Instant::now();
-    let mut cmd = Command::new(&cfg.worker.python);
-    cmd.arg("-u").arg(&script).arg("--model-dir").arg(&cfg.paths.model_dir).arg("--meta-version").arg(cfg.location.meta_model_version.to_string());
-    if cfg.worker.threads > 0 {
-        cmd.arg("--threads").arg(cfg.worker.threads.to_string());
-    }
-    if !cfg.worker.xnnpack {
-        cmd.arg("--no-xnnpack");
-    }
-    let child = cmd
-        .env("TF_CPP_MIN_LOG_LEVEL", "3")
+    let child = Command::from(worker::command(cfg, &script))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -223,6 +214,18 @@ async fn worker_check(cfg: &Config, r: &mut Report) {
                 r.warn("local bird list", "empty: no bird would be filtered by place");
             }
             r.pass("scoring", format!("3 s of silence scored in {:.2}s including model load ({} slice)", took.as_secs_f32(), score["slices"].as_array().map(|a| a.len()).unwrap_or(0)));
+            match score["peak_mb"].as_f64() {
+                Some(mb) => r.pass("worker memory", format!("peak {mb:.0} MB after the first score")),
+                None => r.warn("worker memory", "the worker could not report its memory use"),
+            }
+            let off = hello["xnnpack"].as_bool() == Some(false);
+            if cfg.worker.xnnpack {
+                r.pass("accelerator", "XNNPACK on (worker.xnnpack = true)");
+            } else if off {
+                r.pass("accelerator", "XNNPACK off (worker.xnnpack = false): less memory, slower scoring");
+            } else {
+                r.fail("accelerator", "worker.xnnpack is false, but this TFLite runtime cannot turn XNNPACK off. Memory use will be as with it on; do not count on this setting to save memory here");
+            }
         }
         Ok(Err(e)) => {
             drop(stdin);

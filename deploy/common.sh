@@ -9,6 +9,9 @@ PORT="${SHOEBILL_PORT:-8090}"
 BIRDNET_DIR="${BIRDNET_DIR:-/home/$RUN_AS/BirdNET-Pi}"
 BIRDNET_CONF="${BIRDNET_CONF:-/etc/birdnet/birdnet.conf}"
 STATE_FILE="$DATA_DIR/services-before-shoebill.txt"
+# BirdNET-Pi's own reference recording and the scores its test expects for it.
+REFERENCE_WAV="${REFERENCE_WAV:-$BIRDNET_DIR/tests/testdata/Pica pica_30s.wav}"
+REFERENCE_SCORES="Pica pica:0.9120,0.9316,0.8857"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 need_root() {

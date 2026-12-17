@@ -9,3 +9,5 @@
 .DS_Store
 .venv
 /dist
+__pycache__/
+*.pyc

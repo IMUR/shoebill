@@ -29,6 +29,9 @@ pub struct Slice {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ScoreOut {
     pub ms: u64,
+    /// The most memory the worker has held, in MB, if it could tell.
+    #[serde(default)]
+    pub peak_mb: Option<f64>,
     pub slices: Vec<Slice>,
 }
 
@@ -74,6 +77,20 @@ pub fn install_script(data_dir: &std::path::Path) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// The worker's command line for this configuration, without stdio set up.
+pub fn command(cfg: &crate::config::Config, script: &std::path::Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new(&cfg.worker.python);
+    cmd.arg("-u").arg(script).arg("--model-dir").arg(&cfg.paths.model_dir).arg("--meta-version").arg(cfg.location.meta_model_version.to_string());
+    if cfg.worker.threads > 0 {
+        cmd.arg("--threads").arg(cfg.worker.threads.to_string());
+    }
+    if !cfg.worker.xnnpack {
+        cmd.arg("--no-xnnpack");
+    }
+    cmd.env("TF_CPP_MIN_LOG_LEVEL", "3").env("CUDA_VISIBLE_DEVICES", "");
+    cmd
+}
+
 struct Proc {
     _child: Child,
     stdin: ChildStdin,
@@ -85,22 +102,8 @@ impl Proc {
     async fn start(app: &App) -> Result<Proc> {
         let cfg = app.cfg();
         let script = install_script(&cfg.paths.data_dir)?;
-        let mut cmd = Command::new(&cfg.worker.python);
-        cmd.arg("-u")
-            .arg(&script)
-            .arg("--model-dir")
-            .arg(&cfg.paths.model_dir)
-            .arg("--meta-version")
-            .arg(cfg.location.meta_model_version.to_string());
-        if cfg.worker.threads > 0 {
-            cmd.arg("--threads").arg(cfg.worker.threads.to_string());
-        }
-        if !cfg.worker.xnnpack {
-            cmd.arg("--no-xnnpack");
-        }
+        let mut cmd = Command::from(command(&cfg, &script));
         let mut child = cmd
-            .env("TF_CPP_MIN_LOG_LEVEL", "3")
-            .env("CUDA_VISIBLE_DEVICES", "")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -115,6 +118,9 @@ impl Proc {
             .await
             .map_err(|_| anyhow!("the worker did not answer within 3 minutes"))??;
         p.runtime = hello["runtime"].as_str().unwrap_or("").to_string();
+        if !cfg.worker.xnnpack && hello["xnnpack"].as_bool() != Some(false) {
+            tracing::warn!("worker.xnnpack is false, but this TFLite runtime cannot turn XNNPACK off: memory use will be as with it on");
+        }
         Ok(p)
     }
 

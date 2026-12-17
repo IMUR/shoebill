@@ -1,6 +1,6 @@
 [package]
 name = "shoebill"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Bird-identification appliance server: capture, rules, storage, API and UI in one binary"
 publish = false

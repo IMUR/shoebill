@@ -91,14 +91,16 @@ All JSON. With `auth.password` set, every route needs HTTP Basic; a successful l
 One JSON line in, optionally followed by raw audio; one JSON line out.
 
 ```
-{"op":"hello"}                                   -> {"ok":true,"runtime":"...","labels":6522}
+{"op":"hello"}                                   -> {"ok":true,"runtime":"...","labels":6522,"xnnpack":true,"xnnpack_requested":true}
 {"op":"warm"}                                    -> {"ok":true}            (load the main model now)
 {"op":"species","lat":..,"lon":..,"week":..}     -> {"ok":true,"species":[["Sci name",0.95],...]}
 {"op":"score","samples":N,"overlap":0,"sensitivity":1.25,"top":10,"privacy_threshold":0}
-   + N*2 bytes s16le mono 48 kHz                 -> {"ok":true,"ms":..,"slices":[{"start":0,"end":3,"human":false,"top":[["Sci name",0.91],...]}]}
+   + N*2 bytes s16le mono 48 kHz                 -> {"ok":true,"ms":..,"peak_mb":..,"slices":[{"start":0,"end":3,"human":false,"top":[["Sci name",0.91],...]}]}
 ```
 
-Run it by hand for a parity check: `python3 worker/shoebill_worker.py --model-dir DIR --selftest file.wav`.
+`xnnpack` in the hello is what is actually in effect; `peak_mb` is the most memory the worker process has held.
+
+Parity check: `shoebill selftest file.wav [--expect "Pica pica:0.9120,0.9316,0.8857"]` runs the worker once with the configured Python, model and XNNPACK setting and prints the scores, peak memory and time per 15 s of audio. It exits non-zero if the expected scores do not match (to within 0.002) or if XNNPACK was asked off and could not be turned off.
 
 ## Week numbers
 

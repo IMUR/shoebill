@@ -34,6 +34,9 @@ USAGE:
                  [--birdnet-dir DIR] [--config PATH] [--data-dir DIR]
                  [--listen ADDR:PORT] [--web-only] [--force]
                                       build a config from an existing BirdNET-Pi install
+  shoebill selftest WAV [--expect NAME:P1,P2,...] [--config PATH]
+                                      score a 48 kHz recording with the configured Python
+                                      and model; prints scores, peak memory and timing
   shoebill set section.key=value ... [--config PATH]
                                       change settings in the config file, e.g.
                                       shoebill set capture.enabled=true server.listen=0.0.0.0:80
@@ -51,6 +54,7 @@ struct Args {
     birdnet_dir: Option<PathBuf>,
     data_dir: Option<PathBuf>,
     listen: Option<String>,
+    expect: Option<String>,
     web_only: bool,
     force: bool,
 }
@@ -65,6 +69,7 @@ fn parse_args() -> Result<Args> {
         birdnet_dir: None,
         data_dir: None,
         listen: None,
+        expect: None,
         web_only: false,
         force: false,
     };
@@ -76,6 +81,7 @@ fn parse_args() -> Result<Args> {
             "--birdnet-dir" => a.birdnet_dir = Some(value("--birdnet-dir")?.into()),
             "--data-dir" => a.data_dir = Some(value("--data-dir")?.into()),
             "--listen" => a.listen = Some(value("--listen")?),
+            "--expect" => a.expect = Some(value("--expect")?),
             "--web-only" => a.web_only = true,
             "--force" => a.force = true,
             "--help" | "-h" => a.command = "help".into(),
@@ -111,6 +117,7 @@ fn main() {
         "import-birdnet" => import_birdnet(&args),
         "journal-mode" => journal_mode(&args),
         "set" => set(&args),
+        "selftest" => selftest(&args),
         "check" => runtime().block_on(check::run(&args.config)),
         "run" => runtime().block_on(run(&args)),
         other => Err(anyhow::anyhow!("unknown command {other}\n\n{USAGE}")),
@@ -174,6 +181,27 @@ fn import_birdnet(args: &Args) -> Result<()> {
         println!("  - {n}");
     }
     println!("Next: shoebill check --config {}", args.config.display());
+    Ok(())
+}
+
+/// Score a recording once with the worker exactly as the server would start
+/// it (same Python, model folder, threads and XNNPACK setting). The reference
+/// sensitivity and cutoff are fixed so results compare with BirdNET-Pi's own test.
+fn selftest(args: &Args) -> Result<()> {
+    let Some(wav) = args.positional.first() else {
+        bail!("selftest needs a recording\n\n{USAGE}");
+    };
+    let cfg = Config::load(&args.config)?;
+    let script = worker::install_script(&cfg.paths.data_dir)?;
+    let mut cmd = worker::command(&cfg, &script);
+    cmd.arg("--selftest").arg(wav);
+    if let Some(expect) = &args.expect {
+        cmd.arg("--expect").arg(expect);
+    }
+    let status = cmd.status().with_context(|| format!("cannot start {}", cfg.worker.python))?;
+    if !status.success() {
+        bail!("the self-test did not pass");
+    }
     Ok(())
 }
 

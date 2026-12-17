@@ -218,6 +218,9 @@ async fn process(app: &Arc<App>, worker: &crate::worker::Handle, notifier: &Noti
     {
         let mut st = app.status.lock().unwrap();
         st.last_score_ms = out.ms;
+        if out.peak_mb.is_some() {
+            st.worker_peak_mb = out.peak_mb;
+        }
         st.last_chunk = start_time.format("%Y-%m-%d %H:%M:%S").to_string();
         st.chunks += 1;
     }

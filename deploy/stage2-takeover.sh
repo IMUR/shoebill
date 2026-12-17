@@ -4,7 +4,9 @@
 # Stops BirdNET-Pi's recording, analysis and live-stream services (and
 # Icecast), then turns on shoebill's own capture and scoring. The old web UI
 # on port 80 is left running. birds.db switches to write-ahead journaling.
-# If the checks fail, everything is put back. To undo later: sudo ./rollback.sh
+# Before switching it runs `shoebill check` and scores BirdNET-Pi's reference
+# recording; if either fails, everything is put back.
+# To undo later: sudo ./rollback.sh
 #
 #   sudo ./stage2-takeover.sh
 . "$(dirname "$0")/common.sh"
@@ -42,6 +44,18 @@ if ! as_user /usr/local/bin/shoebill check --config "$CONFIG"; then
 fi
 
 STARTED="$(date '+%Y-%m-%d %H:%M:%S')"
+say "Parity check: BirdNET-Pi's reference recording must score the same"
+if [ -f "$REFERENCE_WAV" ]; then
+  if ! as_user /usr/local/bin/shoebill selftest "$REFERENCE_WAV" --expect "$REFERENCE_SCORES" --config "$CONFIG"; then
+    echo
+    echo "The scores do not match BirdNET-Pi's, so nothing was switched over. Putting things back." >&2
+    "$HERE/rollback.sh"
+    exit 1
+  fi
+else
+  echo "Skipped: $REFERENCE_WAV is not there."
+fi
+
 systemctl start shoebill
 say "Waiting for the first signs of life"
 if wait_for_log "local bird list" 300 "$STARTED"; then

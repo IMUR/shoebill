@@ -40,10 +40,10 @@ All of this was run on Linux x86_64 with the snapshot's model files, sample data
 ### Not verified: needs the Pi
 
 1. **`arecord` on `whisplaysound` feeding shoebill.** The command is the one BirdNET-Pi uses, writing raw PCM to stdout instead of files: `arecord -q -D whisplaysound -f S16_LE -c 2 -r 48000 -t raw`.
-2. **The worker under `tflite_runtime` 2.17.1 on Python 3.13.** It was run under `ai_edge_litert`. It uses only `Interpreter(model_path=…)`, `allocate_tensors`, `get_input_details`, `set_tensor`, `invoke`, `get_tensor`.
-3. **Memory.** This is the main risk. On x86 the worker's resident memory was about 35 MB after start, 170 MB with the main model loaded and **330 MB after the first score**; with `worker.xnnpack = false` it peaked near 190 MB and scored about 30% slower. The Pi has about 415 MiB. BirdNET-Pi's analysis process loads the same models the same way (plus librosa), so the worker should be no larger than what runs today, but that is an inference, not a measurement. shoebill itself used 10 MB web-only and 16 MB in full mode.
+2. **The worker under `tflite_runtime` 2.17.1 on Python 3.13.** It was run under `ai_edge_litert`. It uses only `Interpreter(model_path=…)`, `allocate_tensors`, `get_input_details`, `set_tensor`, `invoke`, `get_tensor`. Turning XNNPACK off additionally needs `OpResolverType.BUILTIN_WITHOUT_DEFAULT_DELEGATES` and the `experimental_op_resolver_type` argument. If the Pi's runtime lacks either, `shoebill check` and the self-test now **fail** rather than carry on with XNNPACK on (since 0.1.1).
+3. **Memory.** This is the main risk. On x86 the worker's resident memory was about 35 MB after start, 170 MB with the main model loaded and **330 MB after the first score**; with `worker.xnnpack = false` it peaked near 190 MB and scored about 30% slower. The Pi has about 415 MiB. BirdNET-Pi's analysis process loads the same models the same way (plus librosa), so the worker should be no larger than what runs today, but that is an inference, not a measurement. `deploy/measure-worker.sh` gets the real numbers on the Pi before stage 2 (section 6). shoebill itself used 10 MB web-only and 16 MB in full mode.
 4. **Speed on the Zero.** BirdNET-Pi took 2.8 to 3.3 s per 15 s chunk. The worker should be similar or faster (no file read, no resampling).
-5. **The deploy scripts.** Syntax-checked and linted only.
+5. **The deploy scripts**, including `measure-worker.sh`. Syntax-checked and linted only.
 6. **Long runs:** behaviour over hours, after the microphone stalls, across midnight and across a reboot.
 7. **Browsers other than Chrome.** Safari on iOS in particular has not been tried.
 
@@ -77,7 +77,7 @@ make test
 make pi          # target/aarch64-unknown-linux-musl/release/shoebill, static
 ```
 
-Building natively on an aarch64 Linux machine with a glibc no newer than the Pi's also works (`make build`), and so does building on the Pi itself, slowly.
+`make pi` needs `cargo-zigbuild` and the musl target. Without them, a native build on an aarch64 Linux machine whose glibc is no newer than the Pi's should also work: `crtr` is Debian trixie aarch64 like the Pi and has cargo and node, so `make build` there gives `target/release/shoebill`. That native build has not been tried.
 
 Copy to the Pi: the binary and the `deploy/` folder.
 
@@ -85,7 +85,14 @@ Copy to the Pi: the binary and the `deploy/` folder.
 scp target/aarch64-unknown-linux-musl/release/shoebill deploy/* birdnet@shoebill:shoebill-deploy/
 ```
 
-**A prebuilt binary** from this source is on `crtr` at `~/prj/shoebill/dist/shoebill-aarch64` (sha256 `778e747406f94664616a96231e84e583444dc9b3ba963c31fc458e8aa0d51e4e`). It is not tracked in git; rebuild after any change. It was run on `crtr` (Debian trixie aarch64, the same OS as the Pi) in web-only mode against a copy of the sample database: `version`, `check`, the API, the UI and a clip all answered, using 15 MB. It has **not** been run in full mode on aarch64.
+**Prebuilt binaries** are on `crtr` in `~/prj/shoebill/dist/`. They are not tracked in git; rebuild after any change.
+
+| File | Version | sha256 | Run on aarch64? |
+|---|---|---|---|
+| `shoebill-aarch64-0.1.1` | 0.1.1 (adds `selftest`, the XNNPACK check, worker peak memory) | `81a1209a41c7b262d79459a406c7344d8c5edfff44bcbdd879b1f7eebb4f3c93` | Yes, web-only on `crtr`: `version`, `check`, API and UI |
+| `shoebill-aarch64` | 0.1.0, commit `7b14b1f` | `778e747406f94664616a96231e84e583444dc9b3ba963c31fc458e8aa0d51e4e` | Yes, web-only on `crtr`: `version`, `check`, API, UI and a clip, using 15 MB |
+
+Neither has been run in full mode on aarch64. Stage 1 behaves the same with either; `measure-worker.sh` and stage 2's parity gate need 0.1.1.
 
 ## 5. Stage 1: frontend only (can be done now)
 
@@ -133,16 +140,19 @@ Do this when someone can watch it for an hour.
 
 **Before.** Note `free -m`, and from the old UI or the log, how long an analysis takes.
 
-**Optional parity check first** (needs the old analysis stopped, or it will compete for memory):
+**Measure first, then choose `worker.xnnpack`** (needs 0.1.1 or later, and stage 1 done):
 
 ```sh
-sudo systemctl stop birdnet_analysis
-~/BirdNET-Pi/birdnet/bin/python3 worker/shoebill_worker.py --model-dir ~/BirdNET-Pi/model \
-  --selftest "$HOME/BirdNET-Pi/tests/testdata/Pica pica_30s.wav"
-# expect KEEP lines for Pica pica at 0.9120, 0.9316, 0.8857
+sudo ./measure-worker.sh
 ```
 
-(`worker/shoebill_worker.py` is in this repository; shoebill also writes a copy to `/var/lib/shoebill/` when it starts the worker.)
+It stops `birdnet_analysis` for a minute or two so two copies of the model are never loaded at once, scores BirdNET-Pi's reference recording with XNNPACK on and then off, and starts the analysis again if it was running. For each run it prints the scores and whether they match (`parity: PASS`), `XNNPACK: on|off`, `peak memory: N MB` and `time per 15 s of audio`. Pick the setting whose peak memory leaves room on the device and whose time stays well under the chunk length:
+
+```sh
+sudo -u birdnet shoebill set worker.xnnpack=false     # only if the numbers say so
+```
+
+Scores are compared to within 0.002, since a different CPU may move the last digit; on x86 they matched to four places either way. `shoebill selftest WAV [--expect NAME:P1,P2,…]` runs the same test by hand with the configured Python, model and XNNPACK setting.
 
 **Run.**
 
@@ -150,12 +160,12 @@ sudo systemctl stop birdnet_analysis
 sudo ./stage2-takeover.sh
 ```
 
-It records which old services were running and enabled, stops and disables `birdnet_recording`, `birdnet_analysis`, `livestream` and `icecast2`, sets `capture.enabled` and `worker.enabled`, runs `shoebill check` (which starts the worker, builds the location list, scores three seconds of silence and reads the microphone for two seconds), and starts shoebill. If the check fails it runs `rollback.sh` by itself.
+It records which old services were running and enabled, stops and disables `birdnet_recording`, `birdnet_analysis`, `livestream` and `icecast2`, and sets `capture.enabled` and `worker.enabled`. Before starting shoebill it runs two gates: `shoebill check` (starts the worker, builds the location list, scores three seconds of silence, reports the worker's peak memory, confirms the XNNPACK setting took effect, and reads the microphone for two seconds), then the parity self-test on BirdNET-Pi's reference recording. If either fails it runs `rollback.sh` by itself.
 
 **Check.**
 
 - `journalctl -u shoebill -f` shows `worker ready (tflite_runtime …)` and `local bird list: 246 species` (the number depends on the week).
-- The header says **Listening**. Activity → Device details shows a microphone level that moves with sound, the model runtime, and "Last check took".
+- The header says **Listening**. Activity → Device details shows a microphone level that moves with sound, the model runtime, "Bird model memory, peak" and "Last check took".
 - Live shows a moving spectrogram and, after the first chunk, "What it's hearing".
 - Play a bird recording near it. A bird expected in Santa Monica is saved and appears under Today without a reload. One that is not expected appears under Ignored with the reason; Unignore, play it again, and it is saved.
 - The clip plays and its spectrogram draws.
@@ -165,14 +175,14 @@ It records which old services were running and enabled, stops and disables `bird
 
 | What | How |
 |---|---|
-| Worker memory | `ps -o rss,cmd -C python3` after the first few chunks |
+| Worker memory | "Bird model memory, peak" in Device details (`worker.peak_mb` in `/api/status`), and `ps -o rss,cmd -C python3` |
 | shoebill memory | `ps -o rss,cmd -C shoebill` |
 | System | `free -m`, and `dmesg | grep -i -E "oom|killed"` after an hour |
 | Time per chunk | "Last check took" in Device details, or `last_score_ms` in `/api/status` |
 | CPU | `top` for a minute: shoebill, python3, arecord |
 | Stability | `systemctl status shoebill` after an hour: no restarts; `dropped_chunks` still 0 |
 
-**If memory is tight.** `shoebill set worker.xnnpack=false` and restart: roughly half the worker memory on x86, slower scoring. If scoring then takes longer than the chunk, `dropped_chunks` will rise; raise `detection.chunk_seconds` no further than 30, or turn XNNPACK back on. `worker.threads` (1 to 4) is the other lever.
+**If memory is tight.** `shoebill set worker.xnnpack=false` and restart: roughly half the worker memory on x86, slower scoring (`measure-worker.sh` gives the Pi's own numbers). If scoring then takes longer than the chunk, `dropped_chunks` will rise; raise `detection.chunk_seconds` no further than 30, or turn XNNPACK back on. `worker.threads` (1 to 4) is the other lever.
 
 **Known side effect.** `birds.db` switches to write-ahead journaling. PHP runs as the `caddy` user; if it cannot create files next to the database, the old UI will fail to read it. If the old UI must keep working during this stage: `shoebill set storage.wal=false`, stop shoebill, `shoebill journal-mode delete`, start shoebill.
 
@@ -213,7 +223,7 @@ src/            the server: main (CLI), config, app (shared state, ring buffer),
                 pipeline, rules, db, clips, notify, import, check, web (API + UI serving)
 worker/         shoebill_worker.py, the Python scoring worker (embedded into the binary at build)
 web/            the Svelte UI; `npm run build` writes web/dist, which the binary embeds
-deploy/         shoebill.service, stage1/2/3 scripts, rollback.sh, common.sh
+deploy/         shoebill.service, stage1/2/3 scripts, measure-worker.sh, rollback.sh, common.sh
 dev/demo.sh     run on a desktop from the snapshot
 docs/           this file and ARCHITECTURE.md
 ```

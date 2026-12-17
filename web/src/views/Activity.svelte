@@ -118,6 +118,7 @@
         {#if status}
           <div><span>Microphone</span><span class="mono">{status.capture.enabled ? `${status.capture.device} · ${status.capture.ok ? Math.round(status.capture.level_db) + ' dB peak' : 'not running'}` : 'not used'}</span></div>
           <div><span>Bird model</span><span class="mono">{status.worker.enabled ? (status.worker.ok ? status.worker.runtime : 'not running') : 'not used'}</span></div>
+          {#if status.worker.peak_mb}<div><span>Bird model memory, peak</span><span class="mono">{Math.round(status.worker.peak_mb)} MB</span></div>{/if}
           <div><span>Last check took</span><span class="mono">{status.worker.last_score_ms ? (status.worker.last_score_ms / 1000).toFixed(1) + ' s' : '—'}</span></div>
           <div><span>Birds expected here</span><span class="mono">{status.local_species || '—'}</span></div>
           <div><span>Detections stored</span><span class="mono">{status.total_detections}</span></div>

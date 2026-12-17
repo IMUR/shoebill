@@ -202,7 +202,7 @@ async fn status(State(app): S) -> Json<Value> {
         "capture": { "enabled": full, "ok": st.capture_ok, "device": cfg.capture.device, "error": st.capture_error,
                      "level_db": st.level_db, "silent_seconds": silent_for },
         "worker": { "enabled": cfg.worker.enabled, "ok": st.worker_ok, "runtime": st.worker_runtime, "error": st.worker_error,
-                    "last_score_ms": st.last_score_ms },
+                    "last_score_ms": st.last_score_ms, "peak_mb": st.worker_peak_mb, "xnnpack": cfg.worker.xnnpack },
         "pipeline": { "last_chunk": st.last_chunk, "chunks": st.chunks, "dropped_chunks": st.dropped_chunks,
                       "chunk_seconds": cfg.detection.chunk_seconds },
         "live": cfg.live.enabled && full,

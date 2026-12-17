@@ -67,6 +67,7 @@ cd web && SHOEBILL=http://127.0.0.1:8090 npm run dev
 ```
 shoebill run            start the server
 shoebill check          test config, paths, model, worker and microphone; prints PASS/WARN/FAIL lines
+shoebill selftest WAV   score a recording once; prints scores, peak memory and timing
 shoebill import-birdnet build a config (and bird choices) from an existing BirdNET-Pi install
 shoebill set a.b=value  change settings in the config file
 shoebill journal-mode   show or change how birds.db is journaled

@@ -50,6 +50,8 @@ pub struct Status {
     pub worker_runtime: String,
     pub worker_error: String,
     pub last_score_ms: u64,
+    /// The most memory the worker has held, in MB.
+    pub worker_peak_mb: Option<f64>,
     pub last_chunk: String,
     pub chunks: u64,
     pub dropped_chunks: u64,

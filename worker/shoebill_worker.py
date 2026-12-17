@@ -10,7 +10,8 @@ Protocol (stdin -> stdout), one request at a time:
   response  one JSON line
 
   {"op":"hello"}
-      -> {"ok":true,"runtime":...,"model":...,"labels":6522}
+      -> {"ok":true,"runtime":...,"model":...,"labels":6522,
+          "xnnpack":true,"xnnpack_requested":true}
 
   {"op":"warm"}        load the main model now instead of on the first score
       -> {"ok":true}
@@ -23,15 +24,18 @@ Protocol (stdin -> stdout), one request at a time:
   {"op":"score","samples":720000,"overlap":0.0,"sensitivity":1.25,
    "top":10,"privacy_threshold":0}
   followed by samples*2 bytes of signed 16-bit little-endian mono 48 kHz PCM
-      -> {"ok":true,"ms":2900,"slices":[
+      -> {"ok":true,"ms":2900,"peak_mb":212.4,"slices":[
             {"start":0.0,"end":3.0,"human":false,
              "top":[["Pica pica",0.912], ...]}, ...]}
 
 Scoring follows BirdNET-Pi (Nachtzuster fork, scripts/utils/analysis.py and
 models.py) so results match the installation this replaces.
 
-Run by hand for a parity check:
-  shoebill_worker.py --model-dir DIR --selftest some_48k_mono.wav
+Run by hand for a parity check (prints scores, peak memory and timing):
+  shoebill_worker.py --model-dir DIR --selftest some_48k.wav
+  shoebill_worker.py --model-dir DIR --selftest "Pica pica_30s.wav" \
+      --expect "Pica pica:0.9120,0.9316,0.8857"
+`shoebill selftest` runs the same thing with the configured Python and model.
 """
 import argparse
 import json
@@ -75,6 +79,17 @@ def load_runtime():
     raise RuntimeError("no TFLite runtime found (" + "; ".join(errors) + ")")
 
 
+def peak_mb():
+    """The most memory this process has held at once, in MB."""
+    try:
+        import resource
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        # kilobytes on Linux, bytes on macOS
+        return round(peak / (1024.0 * 1024.0) if sys.platform == "darwin" else peak / 1024.0, 1)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def read_labels(model_dir, model):
     with open(os.path.join(model_dir, model + "_Labels.txt"), encoding="utf-8") as f:
         labels = [line.strip() for line in f if line.strip()]
@@ -88,13 +103,24 @@ class Worker:
     def __init__(self, model_dir, meta_version=1, threads=None, xnnpack=True):
         tfl, self.runtime = load_runtime()
         self._options = {}
+        # True while the runtime's default accelerator is in use. Asking for it
+        # off only counts if this runtime really has the switch.
+        self.xnnpack = True
+        self.xnnpack_requested = bool(xnnpack)
         if not xnnpack:
             # Plain built-in kernels: slower, but the model's weights are not
             # unpacked into a second copy, which saves a lot of memory.
+            import inspect
+            resolver = getattr(getattr(tfl, "OpResolverType", None), "BUILTIN_WITHOUT_DEFAULT_DELEGATES", None)
             try:
-                self._options["experimental_op_resolver_type"] = tfl.OpResolverType.BUILTIN_WITHOUT_DEFAULT_DELEGATES
+                accepts = "experimental_op_resolver_type" in inspect.signature(tfl.Interpreter.__init__).parameters
+            except (TypeError, ValueError):
+                accepts = False
+            if resolver is not None and accepts:
+                self._options["experimental_op_resolver_type"] = resolver
+                self.xnnpack = False
                 self.runtime += " (no XNNPACK)"
-            except AttributeError:
+            else:
                 self.runtime += " (XNNPACK cannot be turned off in this runtime)"
         Interpreter = tfl.Interpreter
         self.model_dir = model_dir
@@ -208,7 +234,8 @@ def serve(worker):
             op = req.get("op")
             if op == "hello":
                 reply({"ok": True, "runtime": worker.runtime, "model": MODEL,
-                       "meta_model": worker.meta_name, "labels": len(worker.labels)})
+                       "meta_model": worker.meta_name, "labels": len(worker.labels),
+                       "xnnpack": worker.xnnpack, "xnnpack_requested": worker.xnnpack_requested})
             elif op == "warm":
                 if worker.net is None:
                     worker._load_net()
@@ -232,7 +259,7 @@ def serve(worker):
                     top=int(req.get("top", 10)),
                     privacy_threshold=float(req.get("privacy_threshold", 0.0)),
                 )
-                reply({"ok": True, "ms": int((time.time() - t0) * 1000), "slices": slices})
+                reply({"ok": True, "ms": int((time.time() - t0) * 1000), "peak_mb": peak_mb(), "slices": slices})
             elif op == "quit":
                 reply({"ok": True})
                 return
@@ -244,7 +271,13 @@ def serve(worker):
             reply({"ok": False, "error": "%s: %s" % (type(e).__name__, e)})
 
 
-def selftest(worker, path, sensitivity, cutoff):
+def parse_expect(text):
+    """ "Pica pica:0.9120,0.9316,0.8857" -> ("Pica pica", [0.912, 0.9316, 0.8857]) """
+    name, _, values = text.partition(":")
+    return name.strip(), [float(v) for v in values.split(",") if v.strip()]
+
+
+def selftest(worker, path, sensitivity, cutoff, expect=None):
     import wave
     with wave.open(path, "rb") as w:
         if w.getframerate() != SAMPLE_RATE or w.getsampwidth() != 2:
@@ -254,12 +287,35 @@ def selftest(worker, path, sensitivity, cutoff):
         if w.getnchannels() > 1:
             pcm = pcm.reshape(-1, w.getnchannels()).mean(axis=1).astype("<i2")
     t0 = time.time()
+    if worker.net is None:
+        worker._load_net()
+    loaded = time.time() - t0
+    t0 = time.time()
     slices = worker.score(pcm, sensitivity=sensitivity)
-    print("runtime: %s, %d slices in %.2fs" % (worker.runtime, len(slices), time.time() - t0))
+    took = time.time() - t0
+    print("runtime: %s, model loaded in %.2fs, %d slices in %.2fs" % (worker.runtime, loaded, len(slices), took))
+    kept = []
     for s in slices:
         name, p = s["top"][0]
         flag = "KEEP" if p >= cutoff else "    "
+        if p >= cutoff:
+            kept.append((name, p))
         print("%5.1f-%5.1f  %s %-32s %.4f%s" % (s["start"], s["end"], flag, name, p, "  [human]" if s["human"] else ""))
+    print("XNNPACK: %s%s" % ("on" if worker.xnnpack else "off",
+                             "" if worker.xnnpack_requested == worker.xnnpack else "  (asked for off, but this runtime cannot turn it off)"))
+    print("peak memory: %s MB" % peak_mb())
+    print("time per 15 s of audio: %.2f s" % (took * 15.0 / max(1e-9, len(pcm) / SAMPLE_RATE)))
+    ok = True
+    if worker.xnnpack_requested != worker.xnnpack:
+        ok = False
+    if expect:
+        name, want = parse_expect(expect)
+        got = [p for n, p in kept if n == name]
+        # Different CPUs and kernels may move the last digit; anything larger is a real difference.
+        same = len(got) == len(want) and all(abs(a - b) <= 0.002 for a, b in zip(got, want))
+        print("parity: %s  expected %s %s, got %s" % ("PASS" if same else "FAIL", name, want, [round(g, 4) for g in got]))
+        ok = ok and same
+    return ok
 
 
 def main():
@@ -271,11 +327,14 @@ def main():
     ap.add_argument("--selftest", metavar="WAV")
     ap.add_argument("--sensitivity", type=float, default=1.25)
     ap.add_argument("--cutoff", type=float, default=0.7)
+    ap.add_argument("--expect", metavar="NAME:P1,P2,...",
+                    help="with --selftest: fail unless the KEEP lines for NAME match these scores")
     args = ap.parse_args()
 
     worker = Worker(args.model_dir, args.meta_version, args.threads or None, not args.no_xnnpack)
     if args.selftest:
-        selftest(worker, args.selftest, args.sensitivity, args.cutoff)
+        if not selftest(worker, args.selftest, args.sensitivity, args.cutoff, args.expect):
+            sys.exit(1)
     else:
         serve(worker)
 
