@@ -1,0 +1,80 @@
+:root {
+  --bg: #101518;
+  --deep: #0d1215;
+  --card: #182026;
+  --line: #222c33;
+  --edge: #3a4650;
+  --text: #e9eef0;
+  --soft: #c4cfd4;
+  --muted: #9aa8b0;
+  --dim: #6b7a82;
+  --amber: #f0b44c;
+  --amber-bg: #2a2316;
+  --teal: #6cc3bf;
+  --red: #e8665a;
+  --sans: 'IBM Plex Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --mono: 'IBM Plex Mono', ui-monospace, 'SF Mono', Menlo, monospace;
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+html, body, #app { height: 100%; margin: 0; }
+body { background: var(--bg); color: var(--text); font: 15px/1.4 var(--sans); -webkit-font-smoothing: antialiased; }
+button, input, select { font: inherit; color: inherit; }
+button { cursor: pointer; background: none; border: none; padding: 0; -webkit-tap-highlight-color: transparent; }
+button:disabled { cursor: default; }
+:focus-visible { outline: 2px solid var(--teal); outline-offset: 2px; border-radius: 6px; }
+h1, h2, p { margin: 0; }
+i { font-style: italic; }
+
+.mono { font-family: var(--mono); }
+.muted { color: var(--muted); }
+.dim { color: var(--dim); }
+.small { font-size: 13px; }
+.tiny { font-size: 12px; }
+.amber { color: var(--amber); }
+.grow { flex: 1; min-width: 0; }
+.row { display: flex; align-items: center; gap: 10px; }
+.col { display: flex; flex-direction: column; gap: 10px; }
+.wrap { flex-wrap: wrap; }
+
+.card { background: var(--card); border-radius: 18px; overflow: hidden; }
+.card.pad { padding: 16px; }
+.dashed { border: 1px dashed var(--edge); border-radius: 18px; }
+.empty { border: 1px dashed var(--edge); border-radius: 18px; padding: 24px; text-align: center; color: var(--muted); }
+.label { font-size: 12px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
+.title { font-weight: 600; font-size: 17px; }
+
+.btn { min-height: 44px; padding: 0 16px; border-radius: 12px; border: 1px solid var(--edge); display: inline-flex; align-items: center; justify-content: center; gap: 8px; }
+.btn.primary { background: var(--amber); border-color: var(--amber); color: #101518; font-weight: 600; }
+.btn.outline { border-color: var(--amber); color: var(--amber); font-weight: 600; }
+.btn.danger { border-color: var(--red); color: var(--red); }
+.btn.on { border-color: var(--amber); background: var(--amber-bg); color: var(--amber); }
+.btn:disabled { opacity: 0.5; }
+.btn.primary:disabled { background: var(--card); border-color: var(--edge); color: var(--muted); opacity: 1; }
+.icon-btn { width: 44px; min-height: 48px; flex: none; display: flex; align-items: center; justify-content: center; color: var(--dim); }
+.icon-btn:hover { color: var(--soft); }
+
+input[type='text'], input[type='number'], input[type='url'], input[type='search'] {
+  min-height: 44px; width: 100%; border-radius: 12px; border: 1px solid var(--edge); background: var(--bg); color: var(--text); padding: 0 12px;
+}
+input[type='range'] { width: 100%; accent-color: var(--amber); min-height: 32px; }
+input::placeholder { color: var(--dim); }
+
+.bar { height: 6px; background: var(--line); border-radius: 3px; overflow: hidden; }
+.bar > span { display: block; height: 100%; background: var(--amber); border-radius: 3px; }
+
+.seg { display: grid; gap: 8px; }
+.seg button { min-height: 44px; border-radius: 12px; border: 1px solid var(--edge); font-family: var(--mono); }
+.seg button.on { border-color: var(--amber); background: #3a2f1a; color: var(--amber); }
+.seg button:disabled { opacity: 0.4; }
+
+.switch { display: flex; align-items: center; gap: 12px; min-height: 44px; width: 100%; text-align: left; }
+.switch .track { width: 44px; height: 26px; border-radius: 13px; background: var(--edge); position: relative; flex: none; transition: background 0.15s; }
+.switch .track::after { content: ''; position: absolute; top: 3px; left: 3px; width: 20px; height: 20px; border-radius: 10px; background: var(--text); transition: transform 0.15s; }
+.switch[aria-checked='true'] .track { background: var(--amber); }
+.switch[aria-checked='true'] .track::after { transform: translateX(18px); background: #101518; }
+
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; animation: none !important; }
+}

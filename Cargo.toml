@@ -1,0 +1,31 @@
+[package]
+name = "shoebill"
+version = "0.1.0"
+edition = "2021"
+description = "Bird-identification appliance server: capture, rules, storage, API and UI in one binary"
+publish = false
+
+[dependencies]
+anyhow = "1.0.105"
+axum = { version = "0.8.9", features = ["ws"] }
+base64 = "0.23.1"
+chrono = "0.4.46"
+futures-util = "0.3.34"
+libc = "0.2.191"
+mime_guess = "2.0.5"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+rust-embed = "8.14.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "process", "io-util", "sync", "time", "signal", "fs", "net"] }
+tokio-stream = { version = "0.1.19", features = ["sync"] }
+toml = "1.2.3"
+tower-http = { version = "0.7.1", features = ["fs"] }
+tracing = "0.1.45"
+tracing-subscriber = "0.3.24"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true
+panic = "abort"

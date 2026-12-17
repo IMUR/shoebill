@@ -1,0 +1,282 @@
+//! shoebill: capture, decisions, storage, API and UI in one process.
+//! The Python worker next to it only turns audio into scores.
+
+mod app;
+mod capture;
+mod check;
+mod clips;
+mod config;
+mod db;
+mod import;
+mod names;
+mod notify;
+mod pipeline;
+mod rules;
+mod web;
+mod worker;
+
+use anyhow::{bail, Context, Result};
+use app::App;
+use config::Config;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::Instant;
+use tokio::sync::{broadcast, Notify};
+
+const USAGE: &str = "shoebill - bird-identification appliance server
+
+USAGE:
+  shoebill run   [--config PATH]      start the server (default command)
+  shoebill check [--config PATH]      test the config, paths, model, worker and microphone
+  shoebill init  [--config PATH] [--data-dir DIR] [--listen ADDR:PORT]
+                                      write a default config file
+  shoebill import-birdnet --conf /etc/birdnet/birdnet.conf
+                 [--birdnet-dir DIR] [--config PATH] [--data-dir DIR]
+                 [--listen ADDR:PORT] [--web-only] [--force]
+                                      build a config from an existing BirdNET-Pi install
+  shoebill set section.key=value ... [--config PATH]
+                                      change settings in the config file, e.g.
+                                      shoebill set capture.enabled=true server.listen=0.0.0.0:80
+  shoebill journal-mode wal|delete|show [--config PATH]
+                                      change how birds.db is journaled
+  shoebill version
+
+The config file defaults to /etc/shoebill/shoebill.toml (or $SHOEBILL_CONFIG).";
+
+struct Args {
+    command: String,
+    positional: Vec<String>,
+    config: PathBuf,
+    conf: Option<PathBuf>,
+    birdnet_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    listen: Option<String>,
+    web_only: bool,
+    force: bool,
+}
+
+fn parse_args() -> Result<Args> {
+    let mut it = std::env::args().skip(1);
+    let mut a = Args {
+        command: String::new(),
+        positional: Vec::new(),
+        config: std::env::var_os("SHOEBILL_CONFIG").map(PathBuf::from).unwrap_or_else(|| config::DEFAULT_PATH.into()),
+        conf: None,
+        birdnet_dir: None,
+        data_dir: None,
+        listen: None,
+        web_only: false,
+        force: false,
+    };
+    while let Some(arg) = it.next() {
+        let mut value = |name: &str| it.next().with_context(|| format!("{name} needs a value"));
+        match arg.as_str() {
+            "--config" | "-c" => a.config = value("--config")?.into(),
+            "--conf" => a.conf = Some(value("--conf")?.into()),
+            "--birdnet-dir" => a.birdnet_dir = Some(value("--birdnet-dir")?.into()),
+            "--data-dir" => a.data_dir = Some(value("--data-dir")?.into()),
+            "--listen" => a.listen = Some(value("--listen")?),
+            "--web-only" => a.web_only = true,
+            "--force" => a.force = true,
+            "--help" | "-h" => a.command = "help".into(),
+            s if s.starts_with('-') => bail!("unknown option {s}\n\n{USAGE}"),
+            s if a.command.is_empty() => a.command = s.into(),
+            s => a.positional.push(s.into()),
+        }
+    }
+    if a.command.is_empty() {
+        a.command = "run".into();
+    }
+    Ok(a)
+}
+
+fn main() {
+    let args = match parse_args() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("{e:#}");
+            std::process::exit(2);
+        }
+    };
+    let result = match args.command.as_str() {
+        "help" => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        "version" => {
+            println!("shoebill {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        "init" => init(&args),
+        "import-birdnet" => import_birdnet(&args),
+        "journal-mode" => journal_mode(&args),
+        "set" => set(&args),
+        "check" => runtime().block_on(check::run(&args.config)),
+        "run" => runtime().block_on(run(&args)),
+        other => Err(anyhow::anyhow!("unknown command {other}\n\n{USAGE}")),
+    };
+    if let Err(e) = result {
+        eprintln!("shoebill: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio runtime")
+}
+
+fn init(args: &Args) -> Result<()> {
+    if args.config.exists() && !args.force {
+        bail!("{} already exists (use --force to replace it)", args.config.display());
+    }
+    let mut cfg = Config::default();
+    if let Some(dir) = &args.data_dir {
+        cfg.paths.data_dir = dir.clone();
+        cfg.paths.birds_db = dir.join("birds.db");
+        cfg.paths.clips_dir = dir.join("clips");
+        cfg.paths.model_dir = dir.join("model");
+    }
+    if let Some(listen) = &args.listen {
+        cfg.server.listen = listen.clone();
+    }
+    cfg.save(&args.config)?;
+    println!("Wrote {}", args.config.display());
+    Ok(())
+}
+
+fn import_birdnet(args: &Args) -> Result<()> {
+    let conf = args.conf.clone().unwrap_or_else(|| "/etc/birdnet/birdnet.conf".into());
+    if args.config.exists() && !args.force {
+        bail!("{} already exists (use --force to replace it)", args.config.display());
+    }
+    let mut imp = import::from_birdnet(&conf, args.birdnet_dir.as_deref())?;
+    if let Some(dir) = &args.data_dir {
+        imp.config.paths.data_dir = dir.clone();
+    }
+    if let Some(listen) = &args.listen {
+        imp.config.server.listen = listen.clone();
+    }
+    if args.web_only {
+        imp.config.capture.enabled = false;
+        imp.config.worker.enabled = false;
+        imp.notes.push("Web-only: shoebill will not touch the microphone or run the model. BirdNET-Pi keeps detecting; shoebill shows its database".into());
+    }
+    imp.config.save(&args.config)?;
+    let db = db::Db::open(&imp.config.paths.birds_db, &imp.config.shoebill_db(), false, false)
+        .context("the config was written, but the bird choices could not be stored")?;
+    let now = app::now_ts();
+    for (sci, state) in &imp.birds {
+        db.set_bird_state(sci, *state, &now)?;
+    }
+    println!("Wrote {}", args.config.display());
+    println!("Stored choices for {} birds in {}", imp.birds.len(), imp.config.shoebill_db().display());
+    for n in &imp.notes {
+        println!("  - {n}");
+    }
+    println!("Next: shoebill check --config {}", args.config.display());
+    Ok(())
+}
+
+fn set(args: &Args) -> Result<()> {
+    if args.positional.is_empty() {
+        bail!("nothing to set\n\n{USAGE}");
+    }
+    let cfg = Config::load(&args.config)?.with_overrides(&args.positional)?;
+    cfg.save(&args.config)?;
+    for p in &args.positional {
+        println!("set {p}");
+    }
+    println!("Wrote {}. Restart shoebill for it to take effect.", args.config.display());
+    Ok(())
+}
+
+fn journal_mode(args: &Args) -> Result<()> {
+    let cfg = Config::load(&args.config)?;
+    let db = db::Db::open(&cfg.paths.birds_db, &cfg.shoebill_db(), false, false)?;
+    let mode = args.positional.first().map(|s| s.as_str()).unwrap_or("show");
+    let now = match mode {
+        "wal" | "delete" => db.birds_journal_mode(Some(mode))?,
+        "show" => db.birds_journal_mode(None)?,
+        other => bail!("journal-mode takes wal, delete or show, not {other}"),
+    };
+    println!("{}: journal_mode={now}", cfg.paths.birds_db.display());
+    Ok(())
+}
+
+async fn run(args: &Args) -> Result<()> {
+    {
+        use std::io::IsTerminal;
+        // journald adds its own timestamps; colour only when a person is watching
+        tracing_subscriber::fmt().with_target(false).without_time().with_ansi(std::io::stdout().is_terminal()).init();
+    }
+    let cfg = Config::load(&args.config)
+        .with_context(|| format!("no usable config (try `shoebill init --config {}`)", args.config.display()))?;
+    std::fs::create_dir_all(&cfg.paths.data_dir).with_context(|| format!("cannot create {}", cfg.paths.data_dir.display()))?;
+    let db = db::Db::open(&cfg.paths.birds_db, &cfg.shoebill_db(), cfg.capture.enabled, cfg.storage.wal)?;
+    if !db.has_detections_table() {
+        bail!("{} has no detections table. In web-only mode shoebill needs an existing BirdNET-Pi database", cfg.paths.birds_db.display());
+    }
+    let names = names::Names::load(&cfg.paths.model_dir, &cfg.site.language);
+    if names.len() == 0 {
+        tracing::warn!("no bird names found in {}: names will be scientific only", cfg.paths.model_dir.display());
+    }
+    let ffmpeg = clips::ffmpeg_available();
+    if cfg.capture.enabled && cfg.clips.format != "wav" && !ffmpeg {
+        tracing::warn!("clips.format is {} but ffmpeg is missing: clips will be wav", cfg.clips.format);
+    }
+
+    let (bus, _) = broadcast::channel(256);
+    let (live, _) = broadcast::channel(64);
+    let app = Arc::new(App {
+        cfg: RwLock::new(cfg.clone()),
+        cfg_path: args.config.clone(),
+        db,
+        names,
+        bus,
+        live,
+        ring: Mutex::new(app::Ring::new()),
+        status: Mutex::new(app::Status::default()),
+        species: RwLock::new(app::Species::default()),
+        worker: OnceLock::new(),
+        restart_capture: Notify::new(),
+        refresh_species: Notify::new(),
+        last_hearing: Mutex::new(None),
+        session: app::random_token(),
+        started: Instant::now(),
+        ffmpeg,
+    });
+
+    if cfg.worker.enabled {
+        let _ = app.worker.set(worker::spawn(app.clone()));
+        tokio::spawn(pipeline::species_task(app.clone()));
+    }
+    if cfg.capture.enabled {
+        tokio::spawn(capture::run(app.clone()));
+        tokio::spawn(pipeline::run(app.clone()));
+    }
+
+    let mode = if cfg.capture.enabled { "listening" } else { "web-only" };
+    app.log("start", "shoebill started", &format!("{mode} mode, version {}", env!("CARGO_PKG_VERSION")));
+    let listener = tokio::net::TcpListener::bind(&cfg.server.listen).await.with_context(|| format!("cannot listen on {}", cfg.server.listen))?;
+    tracing::info!("shoebill {} ({mode}) on http://{}", env!("CARGO_PKG_VERSION"), cfg.server.listen);
+    if cfg.auth.password.is_empty() {
+        tracing::warn!("no password set: anyone on this network can open the UI");
+    }
+    axum::serve(listener, web::router(app.clone())).with_graceful_shutdown(shutdown()).await?;
+    Ok(())
+}
+
+async fn shutdown() {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut term = signal(SignalKind::terminate()).expect("signal handler");
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term.recv() => {}
+    }
+    tracing::info!("stopping");
+    // Children (arecord, the worker) are killed when their handles drop with the runtime.
+    tokio::spawn(async {
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        std::process::exit(0); // open event streams would otherwise hold the server up
+    });
+}
