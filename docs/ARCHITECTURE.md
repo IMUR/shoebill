@@ -66,6 +66,8 @@ events(id, ts, kind, text, detail)                         -- the Activity log, 
 
 All JSON. With `auth.password` set, every route needs HTTP Basic; a successful login also sets a session cookie so WebSockets work in browsers that do not send Basic credentials on them.
 
+HTTPS (`src/tls.rs`) is optional: with `server.https_listen`, `tls_cert` and `tls_key` set, the same router is served over TLS (rustls) on that address, the certificate files are re-read when they change, the session cookie is marked `Secure`, and the plain-HTTP listener answers with a 307 to `server.public_url` unless `server.redirect_http` is false. If HTTPS cannot start, plain HTTP keeps serving.
+
 | Route | |
 |---|---|
 | `GET /api/status` | mode, whether it is listening, the current problem if not, counts |

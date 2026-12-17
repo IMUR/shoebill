@@ -34,8 +34,8 @@ All of this was run on Linux x86_64 with the snapshot's model files, sample data
 | Web-only against the sample database | `birds.db` was byte-identical afterwards and its journal mode unchanged. |
 | `import-birdnet` | Run on the snapshot's `birdnet.conf` (paths rewritten) with a test exclude list. |
 | Notifications | Posted to a local HTTP listener; the per-bird gap was respected. |
-| Unit tests | 19 pass (`cargo test`): rules, ring buffer, rate halving filter, config, import, databases. |
-| aarch64 binary | Cross-compiled, static (musl), 4.2 MB. Run in web-only mode on `crtr` (Debian trixie aarch64); see section 4. |
+| Unit tests | 20 pass (`cargo test`): rules, ring buffer, rate halving filter, config, import, databases, HTTPS redirect targets. |
+| aarch64 binary | Cross-compiled, static (musl), 5.8 MB with HTTPS. Run in web-only mode on `crtr` (Debian trixie aarch64); see section 4. |
 
 ### Not verified: needs the Pi
 
@@ -51,7 +51,7 @@ All of this was run on Linux x86_64 with the snapshot's model files, sample data
 
 - **Opus.** The live stream is uncompressed 16-bit mono at 24 kHz (about 384 kbit/s) over a WebSocket. Fine on a LAN; no encoder load on the Pi.
 - **Reading ALSA directly from Rust.** `arecord` is still the reader, as a child process. There is one read of the microphone either way.
-- **The map picker.** Settings has place name, coordinates and "Use current location". The latter only works over HTTPS, a browser rule, so on plain HTTP it explains that instead.
+- **The map picker.** Settings has place name, coordinates and "Use current location". Browsers only share a location with HTTPS pages, so the button appears only there; section 8 sets HTTPS up.
 - **Whisplay LCD and button.**
 - Bird photos, BirdWeather, RTSP sources, Apprise (replaced by one ntfy/webhook URL), weekly report, species pages and charts, changing the password or language in the UI, backup/restore, update, reboot and shutdown buttons.
 - **Disk purge.** BirdNET-Pi deletes old clips when the disk fills; shoebill does not. The card is 470 GB and 2% used, so this is not urgent, but it is a gap.
@@ -89,10 +89,11 @@ scp target/aarch64-unknown-linux-musl/release/shoebill deploy/* birdnet@shoebill
 
 | File | Version | sha256 | Run on aarch64? |
 |---|---|---|---|
+| `shoebill-aarch64-0.2.0` | 0.2.0 (adds HTTPS, section 8) | `97cf4adfa5fe8c62c8f23ce6b8f3593ab505f0a03e965db0e9ee60a4b4276ec6` | Yes, web-only on `crtr`, over HTTPS with a self-signed certificate: `check`, login, API, redirect, using 16 MB |
 | `shoebill-aarch64-0.1.1` | 0.1.1 (adds `selftest`, the XNNPACK check, worker peak memory) | `81a1209a41c7b262d79459a406c7344d8c5edfff44bcbdd879b1f7eebb4f3c93` | Yes, web-only on `crtr`: `version`, `check`, API and UI |
 | `shoebill-aarch64` | 0.1.0, commit `7b14b1f` | `778e747406f94664616a96231e84e583444dc9b3ba963c31fc458e8aa0d51e4e` | Yes, web-only on `crtr`: `version`, `check`, API, UI and a clip, using 15 MB |
 
-Neither has been run in full mode on aarch64. Stage 1 behaves the same with either; `measure-worker.sh` and stage 2's parity gate need 0.1.1.
+None has been run in full mode on aarch64. `measure-worker.sh` and stage 2's parity gate need 0.1.1 or later; HTTPS needs 0.2.0. To move an installed device to a newer binary: `sudo install -m 0755 shoebill-aarch64-0.2.0 /usr/local/bin/shoebill && sudo systemctl restart shoebill`; the config file carries over.
 
 ## 5. Stage 1: frontend only (can be done now)
 
@@ -198,7 +199,48 @@ Stops and disables Caddy and PHP-FPM and moves shoebill to port 80. Check `http:
 
 After that, at leisure: enable-at-boot is already set for shoebill by stage 1; reboot once and confirm it comes back listening (BirdNET-Pi's recording and analysis were never enabled at boot on this device, so this is the first time listening survives a reboot). Uninstalling Caddy, PHP, Icecast and the BirdNET-Pi services is optional and not scripted. **Do not delete `~/BirdNET-Pi/birdnet` or `~/BirdNET-Pi/model`**: the worker runs from them.
 
-## 8. Behaviour that differs from BirdNET-Pi
+## 8. HTTPS on `birds.shoes` (needs 0.2.0; independent of stages 2 and 3)
+
+**Why.** Browsers only offer "Use current location" to HTTPS pages, and HTTPS keeps the login off the network in clear text. The domain `birds.shoes` is dedicated to this device and is used bare, with no prefix.
+
+**Shape.** The public DNS name points at the Pi's private address. Nothing is exposed to the internet and no port is forwarded: the name only resolves to something reachable from inside the LAN. The certificate is a normal Let's Encrypt one, proven through a DNS record (DNS-01), so the Pi never has to be reachable from outside. shoebill serves HTTPS itself on port 443 and turns its plain-HTTP port into a redirect.
+
+**Steps.**
+
+1. **Pin the address.** Reserve `192.168.254.136` for the Pi in the router's DHCP settings.
+2. **DNS.** Replace the apex `A` record of `birds.shoes` (currently GoDaddy's "Parked") with `192.168.254.136`. The existing `www` CNAME to `@` can stay.
+3. **Certificate.** On `crtr`, where the GoDaddy token already lives, obtain a certificate for `birds.shoes` (and `www.birds.shoes` if wanted) with an ACME client using the DNS-01 challenge. **Do not copy the token to the Pi**; it has account-wide DNS scope. The token expires 2026-12-21: the first certificate is good for 90 days regardless, but automatic renewal needs the rotated token, so rotate before relying on it.
+4. **Install on the Pi.** Copy the full chain and the private key to `/etc/shoebill/tls/fullchain.pem` and `/etc/shoebill/tls/privkey.pem`, owned by `birdnet`, key mode 0600. Make the renewal on `crtr` repeat this copy. shoebill notices changed files within about a minute and reloads them; no restart.
+5. **Turn it on.**
+
+   ```sh
+   sudo -u birdnet shoebill set server.https_listen=0.0.0.0:443 \
+     server.tls_cert=/etc/shoebill/tls/fullchain.pem server.tls_key=/etc/shoebill/tls/privkey.pem \
+     server.public_url=https://birds.shoes
+   sudo -u birdnet shoebill check        # https lines: certificate loads, expiry, covers birds.shoes, port free
+   sudo systemctl restart shoebill
+   ```
+
+**Check.**
+
+- `journalctl -u shoebill` shows `HTTPS on 0.0.0.0:443 (https://birds.shoes)` and `plain HTTP on … now redirects to HTTPS`.
+- From a machine on the LAN: `curl -sI https://birds.shoes/` answers `401` with no certificate complaint; `curl -sI http://192.168.254.136:8090/` answers `307` with `location: https://birds.shoes/`.
+- In a browser at `https://birds.shoes`: no warning; Settings shows **Use current location** and it fills in the coordinates; the Live tab still connects (in web-only mode it says it is unavailable, as before).
+
+**Things that can go wrong.**
+
+- **The name does not resolve on the LAN.** Some routers and DNS filters drop public names that point at private addresses ("DNS rebinding protection"). Allow `birds.shoes` in that setting, or add a local DNS entry.
+- **Port 443 is taken.** BirdNET-Pi's Caddyfile only declares `http://`, so 443 should be free; `shoebill check` and `ss -ltn` say for sure.
+- **HTTPS fails to start** (bad files, port taken): shoebill logs `HTTPS is off: …`, adds a line to Activity, and keeps serving plain HTTP without redirecting. It never refuses to start over this.
+- **Visiting by IP address** now lands on `https://birds.shoes`. To keep plain HTTP serving the UI as well, `shoebill set server.redirect_http=false`.
+
+**What is public.** The DNS record (a private address, useless from outside) and, through certificate transparency logs, the fact that a certificate for `birds.shoes` exists.
+
+**Verified here:** with a self-signed certificate for `birds.shoes` on x86: login, the `Secure` session cookie, the API, the UI, live audio over `wss`, the redirect, reload after replacing the files, and in headless Chrome the location button filling in coordinates (certificate errors ignored, location mocked). **Not verified:** a real Let's Encrypt certificate, Safari, and anything on the Pi.
+
+**Undo:** `sudo -u birdnet shoebill set server.https_listen=` and restart; put the DNS record back if wanted.
+
+## 9. Behaviour that differs from BirdNET-Pi
 
 - **The include list is gone.** "Only these birds" has no equivalent; imported include entries become favorites. Exclude → ignored, whitelist → added, with the same precedence (ignored wins).
 - **Nothing is scored until the location list has loaded.** BirdNET-Pi treats an empty list as "keep everything".
@@ -209,18 +251,18 @@ After that, at leisure: enable-at-boot is already set for shoebill by stage 1; r
 - **Settings apply without restarts**, including chunk length.
 - **Week number:** unchanged by default. See "Week numbers" in ARCHITECTURE.md for the `birdnet48` option and why it exists.
 
-## 9. Decisions waiting for Fella
+## 10. Decisions waiting for Fella
 
 1. Whether favorites should be the only notification trigger (it is the default: notifications off, "only for my favorites" on).
 2. `location.week_scale`: stay with BirdNET-Pi's behaviour, or switch to the 48-week mapping (fewer birds expected in December: roughly 150 instead of 246 at this location).
 3. Whether to keep mp3 clips (needs ffmpeg per detection) or move to wav (larger, written directly).
 4. What to build next from the "not built" list. The map picker, disk purge and the LCD are the ones the earlier design discussion touched.
 
-## 10. Layout of this repository
+## 11. Layout of this repository
 
 ```
 src/            the server: main (CLI), config, app (shared state, ring buffer), capture, worker (link),
-                pipeline, rules, db, clips, notify, import, check, web (API + UI serving)
+                pipeline, rules, db, clips, notify, import, check, tls (HTTPS), web (API + UI serving)
 worker/         shoebill_worker.py, the Python scoring worker (embedded into the binary at build)
 web/            the Svelte UI; `npm run build` writes web/dist, which the binary embeds
 deploy/         shoebill.service, stage1/2/3 scripts, measure-worker.sh, rollback.sh, common.sh

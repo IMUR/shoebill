@@ -81,10 +81,6 @@
 
   function useHere() {
     locError = '';
-    if (!window.isSecureContext || !navigator.geolocation) {
-      locError = 'Browsers only share your location with pages served over HTTPS, and this one is plain HTTP. Type the coordinates instead.';
-      return;
-    }
     locating = true;
     navigator.geolocation.getCurrentPosition(
       (pos) => {
@@ -94,7 +90,7 @@
         locating = false;
       },
       (err) => {
-        locError = err.code === 1 ? 'Location permission was refused.' : 'Could not get a location fix.';
+        locError = err.code === 1 ? 'Location permission was refused. Allow it for this site in your browser, or type the coordinates.' : 'Could not get a location fix. Type the coordinates instead.';
         locating = false;
       },
       { timeout: 10000 },
@@ -142,6 +138,9 @@
       : [],
   );
   let keptCount = $derived(preview.filter((p) => p.kept).length);
+  // Browsers only offer a location to pages loaded over HTTPS (or from the device itself).
+  const canLocate = typeof window !== 'undefined' && window.isSecureContext && !!navigator.geolocation;
+  let secureUrl = $derived(info?.https && info.public_url?.startsWith('https://') ? info.public_url : '');
   const CHUNKS = [6, 9, 15, 30];
   const FORMATS = ['wav', 'mp3', 'ogg'];
 </script>
@@ -161,7 +160,11 @@
         <label class="col grow" style="gap: 4px"><span class="label">Latitude</span><input type="number" step="0.0001" min="-90" max="90" bind:value={work.latitude} /></label>
         <label class="col grow" style="gap: 4px"><span class="label">Longitude</span><input type="number" step="0.0001" min="-180" max="180" bind:value={work.longitude} /></label>
       </div>
-      <button class="btn" disabled={locating} onclick={useHere}><Icon name="locate" size={16} />{locating ? 'Locating…' : 'Use current location'}</button>
+      {#if canLocate}
+        <button class="btn" disabled={locating} onclick={useHere}><Icon name="locate" size={16} />{locating ? 'Locating…' : 'Use current location'}</button>
+      {:else if secureUrl}
+        <div class="tiny muted">To fill this in from your phone or computer's location, open <a href={secureUrl}>{secureUrl.replace('https://', '')}</a>. Browsers only share a location with secure pages.</div>
+      {/if}
       {#if locError}<div class="tiny amber">{locError}</div>{/if}
       <div class="col" style="gap: 2px; margin-top: 6px">
         <div class="row"><span class="grow">How common a bird must be here</span><span class="mono small">{work.threshold.toFixed(2)}</span></div>

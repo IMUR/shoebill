@@ -34,6 +34,8 @@ pub struct App {
     pub refresh_species: Notify,
     pub last_hearing: Mutex<Option<String>>,
     pub session: String,
+    /// True once the HTTPS listener is up.
+    pub https: std::sync::atomic::AtomicBool,
     pub started: Instant,
     pub ffmpeg: bool,
 }

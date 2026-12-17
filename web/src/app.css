@@ -78,3 +78,4 @@ input::placeholder { color: var(--dim); }
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; animation: none !important; }
 }
+a { color: var(--teal); }

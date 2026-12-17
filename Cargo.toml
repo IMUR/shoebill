@@ -1,6 +1,6 @@
 [package]
 name = "shoebill"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 description = "Bird-identification appliance server: capture, rules, storage, API and UI in one binary"
 publish = false
@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 anyhow = "1.0.105"
 axum = { version = "0.8.9", features = ["ws"] }
+axum-server = { version = "0.9.2", default-features = false, features = ["tls-rustls-no-provider"] }
 base64 = "0.23.1"
 chrono = "0.4.46"
 futures-util = "0.3.34"
@@ -15,6 +16,7 @@ libc = "0.2.191"
 mime_guess = "2.0.5"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 rust-embed = "8.14.0"
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "logging", "tls12"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "process", "io-util", "sync", "time", "signal", "fs", "net"] }

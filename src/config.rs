@@ -40,11 +40,30 @@ impl Default for Site {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Server {
+    /// Plain HTTP address.
     pub listen: String,
+    /// HTTPS address, for example "0.0.0.0:443". Empty means no HTTPS.
+    pub https_listen: String,
+    /// Certificate chain and private key, as PEM files. Renewed files are
+    /// picked up within about a minute, without a restart.
+    pub tls_cert: String,
+    pub tls_key: String,
+    /// The address people should use, for example "https://birds.shoes".
+    /// Plain-HTTP requests are sent there when HTTPS is on.
+    pub public_url: String,
+    /// With HTTPS on, answer plain HTTP with a redirect instead of the UI.
+    pub redirect_http: bool,
 }
 impl Default for Server {
     fn default() -> Self {
-        Server { listen: "0.0.0.0:8090".into() }
+        Server {
+            listen: "0.0.0.0:8090".into(),
+            https_listen: String::new(),
+            tls_cert: String::new(),
+            tls_key: String::new(),
+            public_url: String::new(),
+            redirect_http: true,
+        }
     }
 }
 
@@ -287,6 +306,17 @@ impl Config {
         if self.capture.channels == 0 || self.capture.channels > 8 {
             bail!("capture.channels must be between 1 and 8");
         }
+        if !self.server.https_listen.is_empty() {
+            if self.server.https_listen.parse::<std::net::SocketAddr>().is_err() {
+                bail!("server.https_listen must look like 0.0.0.0:443");
+            }
+            if self.server.tls_cert.is_empty() || self.server.tls_key.is_empty() {
+                bail!("server.https_listen needs server.tls_cert and server.tls_key");
+            }
+        }
+        if !self.server.public_url.is_empty() && !self.server.public_url.starts_with("https://") && !self.server.public_url.starts_with("http://") {
+            bail!("server.public_url must start with https:// or http://");
+        }
         if self.notifications.enabled && !self.notifications.url.is_empty() {
             let u = &self.notifications.url;
             if !(u.starts_with("http://") || u.starts_with("https://")) {
@@ -357,6 +387,11 @@ mod tests {
         assert_eq!(n.detection.confidence, 0.8);
         assert_eq!(n.paths.data_dir, PathBuf::from("/tmp/x"));
         assert_eq!(c.with_overrides(&["auth.password=12345".into()]).unwrap().auth.password, "12345");
+        let t = c
+            .with_overrides(&["server.https_listen=0.0.0.0:443".into(), "server.tls_cert=/etc/shoebill/tls/cert.pem".into(), "server.tls_key=/etc/shoebill/tls/key.pem".into(), "server.public_url=https://birds.shoes".into()])
+            .unwrap();
+        assert_eq!(t.server.public_url, "https://birds.shoes");
+        assert!(c.with_overrides(&["server.https_listen=0.0.0.0:443".into()]).is_err());
         assert!(c.with_overrides(&["capture.nope=1".into()]).is_err());
         assert!(c.with_overrides(&["detection.chunk_seconds=10".into()]).is_err());
         assert!(c.with_overrides(&["capture.enabled=maybe".into()]).is_err());

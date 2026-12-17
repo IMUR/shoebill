@@ -12,6 +12,7 @@ mod names;
 mod notify;
 mod pipeline;
 mod rules;
+mod tls;
 mod web;
 mod worker;
 
@@ -270,6 +271,7 @@ async fn run(args: &Args) -> Result<()> {
         refresh_species: Notify::new(),
         last_hearing: Mutex::new(None),
         session: app::random_token(),
+        https: std::sync::atomic::AtomicBool::new(false),
         started: Instant::now(),
         ffmpeg,
     });
@@ -290,7 +292,33 @@ async fn run(args: &Args) -> Result<()> {
     if cfg.auth.password.is_empty() {
         tracing::warn!("no password set: anyone on this network can open the UI");
     }
-    axum::serve(listener, web::router(app.clone())).with_graceful_shutdown(shutdown()).await?;
+
+    // HTTPS is an addition, never a requirement: if the certificate is missing
+    // or the port is taken, say so and keep serving plain HTTP as before.
+    let mut https = false;
+    if !cfg.server.https_listen.is_empty() {
+        tls::install_crypto();
+        let secure = web::router(app.clone()).layer(axum::Extension(tls::OverTls));
+        match tls::start(&cfg.server, secure).await {
+            Ok(()) => {
+                https = true;
+                let shown = if cfg.server.public_url.is_empty() { format!("https://{}", cfg.server.https_listen) } else { cfg.server.public_url.clone() };
+                tracing::info!("HTTPS on {} ({shown})", cfg.server.https_listen);
+            }
+            Err(e) => {
+                tracing::error!("HTTPS is off: {e:#}");
+                app.log("warn", "HTTPS could not start", &format!("{e:#}"));
+            }
+        }
+    }
+    app.https.store(https, std::sync::atomic::Ordering::Relaxed);
+    let plain = if https && cfg.server.redirect_http {
+        tracing::info!("plain HTTP on {} now redirects to HTTPS", cfg.server.listen);
+        tls::redirect_router(&cfg.server)
+    } else {
+        web::router(app.clone())
+    };
+    axum::serve(listener, plain).with_graceful_shutdown(shutdown()).await?;
     Ok(())
 }
 

@@ -127,6 +127,8 @@ pub async fn run(config_path: &Path) -> Result<()> {
         r.pass("microphone", "not used (web-only)");
     }
 
+    https_check(&cfg, &mut r).await;
+
     // port
     match tokio::net::TcpListener::bind(&cfg.server.listen).await {
         Ok(_) => r.pass("listen address", &cfg.server.listen),
@@ -148,6 +150,48 @@ pub async fn run(config_path: &Path) -> Result<()> {
     }
     println!("All checks passed ({} warning(s)).", r.warned);
     Ok(())
+}
+
+/// Load the certificate and key the way the server will, and say when it runs out.
+async fn https_check(cfg: &Config, r: &mut Report) {
+    let s = &cfg.server;
+    if s.https_listen.is_empty() {
+        r.pass("https", "off (plain HTTP only; browsers will not share a location with the page)");
+        return;
+    }
+    crate::tls::install_crypto();
+    match crate::tls::load(Path::new(&s.tls_cert), Path::new(&s.tls_key)).await {
+        Ok(_) => r.pass("https certificate", format!("{} and its key load", s.tls_cert)),
+        Err(e) => return r.fail("https certificate", format!("{e:#}")),
+    }
+    // Expiry and names, if openssl is around to read them.
+    let out = std::process::Command::new("openssl").args(["x509", "-noout", "-enddate", "-ext", "subjectAltName", "-in", &s.tls_cert]).output();
+    if let Ok(out) = out {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let line: Vec<&str> = text.lines().map(|l| l.trim()).filter(|l| !l.is_empty() && !l.starts_with("X509v3")).collect();
+            r.pass("https certificate", line.join("; "));
+            if !s.public_url.is_empty() {
+                let name = s.public_url.trim_start_matches("https://").trim_start_matches("http://").split(['/', ':']).next().unwrap_or("");
+                let covered = text.split([',', '\n']).any(|part| {
+                    let san = part.trim().trim_start_matches("DNS:");
+                    san == name || (san.starts_with("*.") && name.split_once('.').map(|(_, rest)| rest == &san[2..]).unwrap_or(false))
+                });
+                if covered {
+                    r.pass("https name", format!("the certificate covers {name}"));
+                } else {
+                    r.fail("https name", format!("the certificate does not cover {name}; browsers will warn"));
+                }
+            }
+        }
+    }
+    match std::net::TcpListener::bind(&s.https_listen) {
+        Ok(_) => r.pass("https address", &s.https_listen),
+        Err(e) => r.warn("https address", format!("{} is not free right now ({e}); fine if shoebill is already running", s.https_listen)),
+    }
+    if s.public_url.is_empty() {
+        r.warn("https", "server.public_url is not set; plain-HTTP visitors are redirected to whatever address they typed, which the certificate may not cover");
+    }
 }
 
 /// Start the worker by hand, ask for the local list, and score three seconds of silence.

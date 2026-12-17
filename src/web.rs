@@ -116,8 +116,9 @@ async fn auth(State(app): S, req: Request, next: Next) -> Response {
         })
         .unwrap_or(false);
     if basic_ok {
+        let secure = if req.extensions().get::<crate::tls::OverTls>().is_some() { "; Secure" } else { "" };
         let mut resp = next.run(req).await;
-        if let Ok(v) = HeaderValue::from_str(&format!("{cookie}; Path=/; HttpOnly; SameSite=Lax")) {
+        if let Ok(v) = HeaderValue::from_str(&format!("{cookie}; Path=/; HttpOnly; SameSite=Lax{secure}")) {
             resp.headers_mut().append(header::SET_COOKIE, v);
         }
         return resp;
@@ -206,6 +207,8 @@ async fn status(State(app): S) -> Json<Value> {
         "pipeline": { "last_chunk": st.last_chunk, "chunks": st.chunks, "dropped_chunks": st.dropped_chunks,
                       "chunk_seconds": cfg.detection.chunk_seconds },
         "live": cfg.live.enabled && full,
+        "https": app.https.load(std::sync::atomic::Ordering::Relaxed),
+        "public_url": cfg.server.public_url,
         "today": app::today(),
         "uptime_seconds": app.started.elapsed().as_secs(),
         "total_detections": app.db.total_detections(),
@@ -564,6 +567,8 @@ fn settings_payload(app: &App) -> Value {
             "mode": if cfg.capture.enabled { "full" } else { "web-only" },
             "device": cfg.capture.device,
             "week": sp.week,
+            "https": app.https.load(std::sync::atomic::Ordering::Relaxed),
+            "public_url": cfg.server.public_url,
         }
     })
 }

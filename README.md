@@ -74,6 +74,8 @@ shoebill journal-mode   show or change how birds.db is journaled
 shoebill init           write a default config
 ```
 
+HTTPS is optional: point `server.https_listen`, `server.tls_cert` and `server.tls_key` at a certificate and shoebill serves it and redirects plain HTTP (HANDOFF section 8).
+
 Config lives in one file, `/etc/shoebill/shoebill.toml` by default. Every setting is described in [`src/config.rs`](src/config.rs).
 
 ## More
