@@ -56,6 +56,14 @@ PYTHON=.venv/bin/python dev/demo.sh full /path/to/snapshot   # whole pipeline; a
 
 Then open http://127.0.0.1:8090. In `full`, the recording is a Eurasian Magpie, which is not expected in Santa Monica: it appears under **Ignored** with the reason, and **Unignore** makes the next check keep it.
 
+Without the snapshot, made-up data is enough to work on the UI (no microphone, so Live stays empty):
+
+```sh
+cargo build
+target/debug/shoebill seed-demo --data-dir demo-data
+target/debug/shoebill run --config demo-data/shoebill.toml
+```
+
 To work on the UI with hot reload against any running shoebill:
 
 ```sh
@@ -72,6 +80,7 @@ shoebill import-birdnet build a config (and bird choices) from an existing BirdN
 shoebill set a.b=value  change settings in the config file
 shoebill journal-mode   show or change how birds.db is journaled
 shoebill init           write a default config
+shoebill seed-demo      for development: fill a folder with made-up birds, recordings and a config
 ```
 
 HTTPS is optional: point `server.https_listen`, `server.tls_cert` and `server.tls_key` at a certificate and shoebill serves it and redirects plain HTTP (HANDOFF section 8).
@@ -82,6 +91,7 @@ Config lives in one file, `/etc/shoebill/shoebill.toml` by default. Every settin
 
 - [`docs/HANDOFF.md`](docs/HANDOFF.md): summary, what is verified, what is not built, and the staged on-device plan with rollback.
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md): the rules, both databases, the API, the worker protocol.
+- [`docs/UI-PLAN.md`](docs/UI-PLAN.md): the new five-section UI: decisions, the API behind it, and the task list.
 - [`deploy/`](deploy/): the systemd unit and the stage scripts.
 
 The BirdNET model files are not in this repository. Check their license before redistributing them.

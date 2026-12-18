@@ -1,0 +1,108 @@
+# The new UI: decisions, API and task list
+
+This is the working plan for replacing shoebill's first UI (Today, Live, Settings, Activity) with the five-section design agreed on 2026-12-18. It is written so that someone with no other context can pick up the next task.
+
+- **Source of truth for code:** `github.com/IMUR/shoebill`. Work on a branch, open a pull request.
+- **Nothing here touches capture or scoring.** `src/capture.rs`, `src/pipeline.rs`, `src/worker.rs`, `src/rules.rs` and the Python worker stay as they are.
+- **Nothing reaches the Pi from a pull request.** Deploying is a separate, staged step (see `docs/HANDOFF.md`).
+
+## 1. Decisions
+
+| Topic | Decision |
+|---|---|
+| Stack | Unchanged: Rust server, Svelte 5 UI embedded in it, Python scoring worker |
+| UI language | TypeScript (the existing `.js` files get converted) |
+| Existing views | Replaced, not patched |
+| Photos | Wikipedia, fetched once per bird and cached on the device |
+| Notifications | Not in the first build. The server-side ntfy/webhook setting stays as it is |
+| Scope | All five sections |
+| Mic error | A red `!` on the Settings menu item; Settings shows the problem and a Restart listening button |
+
+Words used below: the **menu** is the main navigation (bottom bar on a phone, left drawer on a desktop). **Tabs** are the toggle row inside a page.
+
+## 2. The screens
+
+**Menu:** Species, Timeline, Collection, Stats, Settings. Collection carries a number when new birds wait to be confirmed. Settings carries a red `!` when the microphone is not being heard.
+
+**Species** has three tabs: Activity (default), Live, Ignored.
+- *Activity:* one row per bird across all days, most recently heard first. Controls on one slim row: a Sort dropdown (Recent, Most heard, A to Z) and a Favorites toggle. No date filter. A row shows, left to right: expand arrow, picture, common name with a small "last heard" time under it, then star and ignore buttons. Tapping anywhere but the two buttons expands the row. Expanded: the scientific name, the bird's newest detections (time, confidence bar, percent), and "Open bird card".
+- *Live:* the scrolling spectrogram, the microphone level, and "what it is hearing" (the current scores, including ones below the cutoff). No state indicator.
+- *Ignored:* birds you ignored, and birds heard but not expected here. A pin marks a bird on the local list, a plus marks one you added. Each has Unignore; for a bird not expected here, un-ignoring adds it to your birds.
+- Tapping a detection opens the detection page: spectrogram, Play, Favorite, Open bird card, Delete.
+
+**Timeline** has Day, Week, Month.
+- *Day:* a grid, one row per bird, one column per hour, shaded by count. Tapping a cell shows the bird, hour and count, with a link to its card. Previous and next day.
+- *Week:* seven columns, each a stack of that day's birds, most heard first (six, then "+n").
+- *Month:* a calendar shaded by how busy each day was, with the day's top bird. Tapping a day opens it in Day.
+
+**Collection:** every saved bird as a card, grey until you mark it seen, then in colour. Above the cards, the queue of new birds, each with "Seen" and "Later". A bird's card page: picture, names, seen toggle, first heard, times heard, best match, last heard, hours it is heard, best recording, Favorite, Ignore.
+
+**Stats:** a 7 / 30 / 60 day range, three tiles (detections, species, busiest hour) and three charts: when each bird is heard (heat rows), most heard (bars), new birds over time (bars, with the list of arrivals).
+
+**Settings:** as today, plus a "Local birds" entry ("View the list or add a bird") that slides to a sub-page: a search box over the list of birds expected here. Typing a bird that is not on the list offers Add. Device details and the event log sit under Settings (the old Activity view).
+
+## 3. Rules the server follows
+
+- An ignored bird is left out of every list and count, except the Ignored tab and its own card.
+- The new-birds queue holds every bird first heard on or after the day this version first ran (`meta.queue_since` in `shoebill.db`), until you mark it seen or tap Later. An existing database therefore does not start with every bird in the queue.
+- `birds.db` keeps BirdNET-Pi's table layout. Seen and Later live in `shoebill.db` (`birds.seen`, `birds.skipped`). An older shoebill binary still works with these columns present, so rolling back is safe.
+- Star, ignore, add, seen and Later apply at once and are undone by sending `before` back to `PUT /api/birds/state`. Settings are edited as a working copy and saved.
+
+## 4. The API for the new screens
+
+All of it is in `src/web/screens.rs`. Every response is a Rust struct with a doc comment, and `cargo test` writes the same types as TypeScript to `web/src/lib/api/`. **Do not edit those files by hand**; change the struct, run `cargo test`, commit both.
+
+| Call | For | TypeScript type |
+|---|---|---|
+| `GET /api/species` | Activity tab | `SpeciesList` |
+| `GET /api/species/ignored` | Ignored tab | `IgnoredList` |
+| `GET /api/birds/detections?sci=&limit=&offset=` | expanded row, card | `BirdDetections` |
+| `GET /api/birds/card?sci=` | bird card | `BirdCard` |
+| `GET /api/timeline/day?date=` | Day | `TimelineDay` |
+| `GET /api/timeline/week?end=` | Week | `TimelineWeek` |
+| `GET /api/timeline/month?month=YYYY-MM` | Month | `TimelineMonth` |
+| `GET /api/collection` | Collection and its queue | `Collection` |
+| `GET /api/stats?days=` | Stats | `Stats` |
+| `GET /api/birds/local` | Settings > Local birds | `LocalBirds` |
+| `POST /api/birds/seen {sci, on}` | Seen | `BirdChange` |
+| `POST /api/birds/skip {sci, on}` | Later | `BirdChange` |
+| `GET /api/status` → `queue` | the number on Collection | (not typed yet) |
+
+Already there from the first UI and still used: `/api/status`, `/api/birds/star`, `/api/birds/ignore`, `/api/birds/add`, `/api/birds/search`, `/api/birds/state`, `/api/detections/{id}` (DELETE), `/api/settings`, `/api/location/preview`, `/api/system`, `/api/activity`, `/api/hearing`, `/api/events` (server-sent events), `/api/live` (WebSocket audio). These answer with untyped JSON; their TypeScript types are written by hand in task 2.
+
+The microphone state for the Settings `!` is already in `/api/status`: `listening`, `problem`, and `capture.silent_seconds`.
+
+**Speed.** Reads limited to a range of days use the Date index. The one read of the whole table (a line per bird) is kept in memory and updated in place when a detection is saved; see `SummaryCache` in `src/db/rollups.rs`. All of these run on a blocking thread and, when `birds.db` is in WAL mode, on their own read-only connection, so no page load can make the pipeline wait. Measured on a desktop with 315,000 rows: the whole-table read 0.2 s warm, a card for a bird with 75,000 rows 0.1 s, everything else a few milliseconds. **Not yet measured on the Pi** (task 8).
+
+## 5. Working without a Pi
+
+```sh
+cargo build
+target/debug/shoebill seed-demo --data-dir demo-data      # 60 days of made-up birds, recordings and a config
+target/debug/shoebill run --config demo-data/shoebill.toml
+cd web && SHOEBILL=http://127.0.0.1:8090 npm run dev       # the UI with hot reload
+```
+
+The demo has every kind of row: favorites, seen and unseen birds, two birds in the queue, ignored birds of each kind, birds on the local list that were never heard, and birds that can be added. Recordings for the last three days play and draw a spectrogram. There is no microphone, so Live shows nothing.
+
+## 6. Task list
+
+One task per pull request. A task is done when its check passes and `cargo test` and `npm run build` are clean.
+
+1. **Server: data for the new screens.** *Done in the pull request that added this file.* Check: `cargo test` (73 tests).
+2. **UI foundation.** Convert `web/` to TypeScript (`main.ts`, `lib/api.ts`, `lib/spectro.ts`, `svelte-check` in `npm run build`). Hand-write types for the untyped calls listed above in `lib/api/legacy.ts`. Build the shell in `App.svelte`: the menu (bottom bar under 860 px wide, the breakpoint the first UI already uses; left drawer above), with the Collection number and the Settings `!`. Add `lib/state.svelte.ts`: one shared store for status, plus `star`, `ignore`, `seen`, `skip` actions that update the screen at once, show a toast with Undo, and call the API. Add the shared components with fixed inputs and placeholder drawing where needed: `Tabs`, `SortMenu`, `Toast`, `Badge`, `BackButton`, `Card`, `Field`, `BirdPhoto` (silhouette for now), `HeatGrid`, `ConfidenceBar`, `DetectionRow`, `FavoriteButton`, `IgnoreButton`, `Spectrogram`. Check: the five menu items switch between empty pages against the demo; star in one place shows in another without a reload.
+3. **Species.** `views/species/`: `Species.svelte` (tabs), `ActivityList.svelte`, `SpeciesRow.svelte`, `Live.svelte` (moved from the old view), `Ignored.svelte`; the detection page (`Detail.svelte`, kept). Remove `Today.svelte`. Check: section 2 "Species", line by line, against the demo, at 390 px and 1280 px wide.
+4. **Settings.** `views/settings/`: `Settings.svelte`, `LocalBirds.svelte`, `Device.svelte` (the old `Activity.svelte`, renamed: "Activity" now means the Species tab). The microphone problem card. Remove the notification switches from the mockup's Settings; keep the existing notification fields. Check: add a bird from Local birds and see it in the list with a plus; Save still works as before.
+5. **Timeline.** `views/timeline/`: `Timeline.svelte`, `Day.svelte`, `Week.svelte`, `Month.svelte`. Check: section 2 "Timeline" against the demo; a month with no data draws an empty calendar.
+6. **Collection and the bird card.** `views/collection/`: `Collection.svelte`, `ConfirmQueue.svelte`, `BirdCard.svelte`. Check: Seen and Later each remove a bird from the queue and the menu number drops; Undo restores it.
+7. **Stats.** `views/stats/`: `Stats.svelte`, `TimeOfDay.svelte`, `TopBirds.svelte`, `NewBirds.svelte`. Check: the three tiles and charts agree with `GET /api/stats` for 7, 30 and 60 days.
+8. **Measure on the Pi.** Through the on-device agent, on the real database: time each call in section 4, and confirm zero dropped chunks while a browser clicks through every screen. Needs a strong reviewer.
+9. **Photos.** `src/photos.rs`: `GET /api/birds/photo?sci=` fetches the bird's picture from Wikipedia on first use, saves it under the data folder, and serves the saved file afterwards. A slow or failed fetch must answer quickly with "no photo" and never hold a blocking thread for long; record the picture's credit and licence with it. `BirdPhoto` then shows it. Needs a strong reviewer.
+10. **Restart listening.** `POST /api/capture/restart` (`App::restart_capture` already exists and `capture.rs` waits on it). Confirm on a desktop with `dev/demo.sh full` that the ring buffer and pipeline recover, then wire the button. Touches capture: needs a strong reviewer and the Pi test in task 8 repeated.
+11. **Final review before the Pi.** One pass over everything by a strong model: every screen against section 2, every rule in section 3, the real-bird test from `docs/HANDOFF.md`, then the staged deploy.
+
+## 7. Open points
+
+- The mockup is a private design file, not in this repository. Section 2 is its written form. Screenshots of each screen should be added under `docs/mockup/` before task 3.
+- The Species row shows a small "last heard" time and no count. This was left as "good enough for now".
+- Text search over detections, per-detection notes, and a "best recordings" page exist in BirdNET-Pi and are not in this design (see `docs/FEATURE-MAP.md`).

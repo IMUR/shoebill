@@ -132,6 +132,31 @@ impl Ring {
 }
 
 impl App {
+    /// The shared state as it is at start-up: nothing captured, no worker yet.
+    pub fn new(cfg: Config, cfg_path: PathBuf, db: Db, names: Names, ffmpeg: bool) -> App {
+        let (bus, _) = broadcast::channel(256);
+        let (live, _) = broadcast::channel(64);
+        App {
+            cfg: RwLock::new(cfg),
+            cfg_path,
+            db,
+            names,
+            bus,
+            live,
+            ring: Mutex::new(Ring::new()),
+            status: Mutex::new(Status::default()),
+            species: RwLock::new(Species::default()),
+            worker: OnceLock::new(),
+            restart_capture: Notify::new(),
+            refresh_species: Notify::new(),
+            last_hearing: Mutex::new(None),
+            session: random_token(),
+            https: std::sync::atomic::AtomicBool::new(false),
+            started: Instant::now(),
+            ffmpeg,
+        }
+    }
+
     pub fn cfg(&self) -> Config {
         self.cfg.read().unwrap().clone()
     }
