@@ -20,7 +20,7 @@
 use super::{bad, check_bird, clip_url, kind, valid_date, Api, ApiError, BirdReq, S};
 use crate::app::{self, App};
 use crate::db::{BirdState, Detection, SpeciesSummary};
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::{Datelike, NaiveDate};
@@ -362,6 +362,16 @@ pub(super) fn build_bird_detections(app: &App, sci: &str, limit: u32, offset: u3
 
 pub(super) async fn bird_detections(State(app): S, Query(q): Query<BirdQuery>) -> Api<Json<BirdDetections>> {
     off_thread(app, move |app| build_bird_detections(app, q.sci.trim(), q.limit.unwrap_or(6), q.offset.unwrap_or(0))).await
+}
+
+/// `GET /api/detections/{id}`: one saved detection, for a page opened from
+/// a link or after a reload.
+pub(super) async fn detection(State(app): S, Path(id): Path<i64>) -> Api<Json<DetectionOut>> {
+    off_thread(app, move |app| match app.db.detection(id)? {
+        Some(d) => Ok(DetectionOut::from(&d)),
+        None => Err(not_found("no such detection")),
+    })
+    .await
 }
 
 // ---- Timeline ----------------------------------------------------------------
@@ -1135,13 +1145,24 @@ mod tests {
         }
         let (_, status) = call(&w, "GET", "/api/status", None).await;
         assert_eq!(status["queue"], 2);
+
+        let id = w.app.db.recent_detections(1).unwrap()[0].id;
+        let (status, det) = call(&w, "GET", &format!("/api/detections/{id}"), None).await;
+        assert_eq!((status, det["com"].as_str(), det["time"].as_str()), (StatusCode::OK, Some("American Crow"), Some("09:30:00")));
+        assert!(det["clip"].as_str().unwrap().starts_with("/clips/2026-12-17/American_Crow/"));
+        assert_eq!(call(&w, "GET", "/api/detections/999999", None).await.0, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
     async fn seen_later_and_undo() {
         let w = world("seen");
+        let mut announced = w.app.bus.subscribe();
         let (status, r) = call(&w, "POST", "/api/birds/seen", Some(json!({ "sci": ALLEN }))).await;
         assert_eq!(status, StatusCode::OK, "{r}");
+        // every open screen is told, with the bird's new choices
+        let event = std::iter::from_fn(|| announced.try_recv().ok()).find(|(name, _)| name == "birds").expect("a birds event");
+        let event: Value = serde_json::from_str(&event.1).unwrap();
+        assert_eq!((event["sci"].as_str(), event["state"]["seen"].as_bool()), (Some(ALLEN), Some(true)));
         assert_eq!((r["com"].as_str(), r["before"]["seen"].as_bool(), r["after"]["seen"].as_bool()), (Some("Allen's Hummingbird"), Some(false), Some(true)));
         assert_eq!(queue_count(&w.app), 1);
 

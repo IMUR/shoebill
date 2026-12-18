@@ -1,7 +1,7 @@
 // One spectrogram renderer for both saved clips and the live view, so the two
 // always look alike. Everything is drawn in the browser from raw samples.
 
-const STOPS = [
+const STOPS: [number, number, number][] = [
   [13, 20, 23],
   [20, 68, 74],
   [47, 143, 138],
@@ -9,7 +9,7 @@ const STOPS = [
   [255, 243, 214],
 ];
 
-function color(v) {
+function color(v: number): [number, number, number] {
   v = Math.max(0, Math.min(0.999, v)) * 4;
   const i = Math.floor(v);
   const f = v - i;
@@ -41,7 +41,7 @@ const im = new Float32Array(SIZE);
 
 // Loudness of each frequency bin, 0..1, for SIZE samples starting at `offset`.
 // Samples are floats in -1..1. Returns SIZE/2 bins from 0 Hz to half the sample rate.
-function spectrum(samples, offset, out) {
+function spectrum(samples: Float32Array, offset: number, out: Float32Array) {
   for (let i = 0; i < SIZE; i++) {
     const s = offset + i < samples.length ? samples[offset + i] : 0;
     re[rev[i]] = s * hann[i];
@@ -71,7 +71,7 @@ function spectrum(samples, offset, out) {
 const bins = new Float32Array(SIZE / 2);
 
 // Paint one column at x: `topBin` bins squeezed into the canvas height, low notes at the bottom.
-function paintColumn(ctx, x, height, topBin) {
+function paintColumn(ctx: CanvasRenderingContext2D, x: number, height: number, topBin: number) {
   const img = ctx.createImageData(1, height);
   for (let y = 0; y < height; y++) {
     const from = Math.floor(((height - 1 - y) / height) * topBin);
@@ -90,8 +90,8 @@ function paintColumn(ctx, x, height, topBin) {
 export const TOP_HZ = 12000;
 
 // Draw a whole clip across the canvas.
-export function drawClip(canvas, samples, sampleRate) {
-  const ctx = canvas.getContext('2d');
+export function drawClip(canvas: HTMLCanvasElement, samples: Float32Array, sampleRate: number) {
+  const ctx = canvas.getContext('2d')!;
   const { width, height } = canvas;
   const topBin = Math.min(SIZE / 2, Math.round((TOP_HZ / (sampleRate / 2)) * (SIZE / 2)));
   const span = Math.max(1, samples.length - SIZE);
@@ -101,18 +101,24 @@ export function drawClip(canvas, samples, sampleRate) {
   }
 }
 
-export function clear(canvas) {
-  const ctx = canvas.getContext('2d');
+export function clear(canvas: HTMLCanvasElement) {
+  const ctx = canvas.getContext('2d')!;
   ctx.fillStyle = 'rgb(13,20,23)';
   ctx.fillRect(0, 0, canvas.width, canvas.height);
 }
 
-// Fetch and decode a clip. Returns { samples, sampleRate, seconds }.
-export async function loadClip(url) {
+export interface Clip {
+  samples: Float32Array;
+  sampleRate: number;
+  seconds: number;
+}
+
+// Fetch and decode a clip.
+export async function loadClip(url: string): Promise<Clip> {
   const res = await fetch(url);
   if (!res.ok) throw new Error(res.status === 404 ? 'The clip for this detection is missing' : `Could not load the clip (${res.status})`);
   const data = await res.arrayBuffer();
-  const Offline = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+  const Offline: typeof OfflineAudioContext = window.OfflineAudioContext || (window as any).webkitOfflineAudioContext;
   const decoder = new Offline(1, 1, 48000);
   const audio = await decoder.decodeAudioData(data);
   return { samples: audio.getChannelData(0), sampleRate: audio.sampleRate, seconds: audio.duration };
@@ -120,9 +126,17 @@ export async function loadClip(url) {
 
 // A scrolling spectrogram fed with 16-bit samples as they arrive.
 export class LiveSpectrogram {
-  constructor(canvas, sampleRate, columnsPerSecond = 30) {
+  canvas: HTMLCanvasElement;
+  ctx: CanvasRenderingContext2D;
+  rate: number;
+  hop: number;
+  topBin: number;
+  buffer: Float32Array;
+  filled: number;
+
+  constructor(canvas: HTMLCanvasElement, sampleRate: number, columnsPerSecond = 30) {
     this.canvas = canvas;
-    this.ctx = canvas.getContext('2d');
+    this.ctx = canvas.getContext('2d')!;
     this.rate = sampleRate;
     this.hop = Math.round(sampleRate / columnsPerSecond);
     this.topBin = Math.min(SIZE / 2, Math.round((TOP_HZ / (sampleRate / 2)) * (SIZE / 2)));
@@ -131,7 +145,7 @@ export class LiveSpectrogram {
     clear(canvas);
   }
 
-  push(int16) {
+  push(int16: Int16Array) {
     let i = 0;
     while (i < int16.length) {
       const room = this.buffer.length - this.filled;
@@ -167,8 +181,8 @@ export class LiveSpectrogram {
 
 // Recompute a stored confidence as if it had been scored at another sensitivity.
 // Same formula as the server (src/rules.rs).
-const slope = (s) => Math.max(0.5, Math.min(1 - (s - 1), 1.5));
-export function rescore(confidence, oldSens, newSens) {
+const slope = (s: number) => Math.max(0.5, Math.min(1 - (s - 1), 1.5));
+export function rescore(confidence: number, oldSens: number, newSens: number): number {
   const p = Math.max(1e-6, Math.min(1 - 1e-6, confidence));
   const logit = Math.log(p / (1 - p)) / slope(oldSens);
   return 1 / (1 + Math.exp(-slope(newSens) * logit));

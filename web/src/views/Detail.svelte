@@ -1,6 +1,6 @@
 <script>
-  import { pct } from '../lib/api.js';
-  import { loadClip, drawClip, clear } from '../lib/spectro.js';
+  import { pct } from '../lib/api';
+  import { loadClip, drawClip, clear } from '../lib/spectro';
   import Icon from '../lib/Icon.svelte';
 
   let { det, bird, onclose, onstar, onignore, ondelete } = $props();

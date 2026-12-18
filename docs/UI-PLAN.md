@@ -3,6 +3,7 @@
 This is the working plan for replacing shoebill's first UI (Today, Live, Settings, Activity) with the five-section design agreed on 2026-12-18. It is written so that someone with no other context can pick up the next task.
 
 - **Source of truth for code:** `github.com/IMUR/shoebill`. Work on a branch, open a pull request.
+- **UI work goes into the `new-ui` branch, not `main`.** Until every screen is built the UI is part old and part stand-in, so pull requests for tasks 3 to 10 target `new-ui`. It is merged into `main` once, after task 11. `main` keeps the first UI, complete and working.
 - **Nothing here touches capture or scoring.** `src/capture.rs`, `src/pipeline.rs`, `src/worker.rs`, `src/rules.rs` and the Python worker stay as they are.
 - **Nothing reaches the Pi from a pull request.** Deploying is a separate, staged step (see `docs/HANDOFF.md`).
 
@@ -66,9 +67,12 @@ All of it is in `src/web/screens.rs`. Every response is a Rust struct with a doc
 | `GET /api/birds/local` | Settings > Local birds | `LocalBirds` |
 | `POST /api/birds/seen {sci, on}` | Seen | `BirdChange` |
 | `POST /api/birds/skip {sci, on}` | Later | `BirdChange` |
-| `GET /api/status` → `queue` | the number on Collection | (not typed yet) |
+| `GET /api/detections/{id}` | a detection page opened from a link | `Detection` |
+| `GET /api/status` → `queue` | the number on Collection | `Status` in `lib/types.ts` (by hand) |
 
-Already there from the first UI and still used: `/api/status`, `/api/birds/star`, `/api/birds/ignore`, `/api/birds/add`, `/api/birds/search`, `/api/birds/state`, `/api/detections/{id}` (DELETE), `/api/settings`, `/api/location/preview`, `/api/system`, `/api/activity`, `/api/hearing`, `/api/events` (server-sent events), `/api/live` (WebSocket audio). These answer with untyped JSON; their TypeScript types are written by hand in task 2.
+Already there from the first UI and still used: `/api/status`, `/api/birds/star`, `/api/birds/ignore`, `/api/birds/add`, `/api/birds/search`, `/api/birds/state`, `/api/detections/{id}` (DELETE), `/api/settings`, `/api/location/preview`, `/api/system`, `/api/activity`, `/api/hearing`, `/api/events` (server-sent events), `/api/live` (WebSocket audio). These answer with untyped JSON. Their TypeScript types are written by hand in `web/src/lib/types.ts`, by whichever task first needs them (`Status` and the search result are there already).
+
+The `birds` event (on `/api/events`) carries the bird's new choices: `{ sci, state }`. The shared store listens to it, so a change made on another phone shows up here too.
 
 The microphone state for the Settings `!` is already in `/api/status`: `listening`, `problem`, and `capture.silent_seconds`.
 
@@ -80,19 +84,43 @@ The microphone state for the Settings `!` is already in `/api/status`: `listenin
 cargo build
 target/debug/shoebill seed-demo --data-dir demo-data      # 60 days of made-up birds, recordings and a config
 target/debug/shoebill run --config demo-data/shoebill.toml
-cd web && SHOEBILL=http://127.0.0.1:8090 npm run dev       # the UI with hot reload
+cd web && npm ci && SHOEBILL=http://127.0.0.1:8090 npm run dev   # the UI with hot reload
 ```
 
 The demo has every kind of row: favorites, seen and unseen birds, two birds in the queue, ignored birds of each kind, birds on the local list that were never heard, and birds that can be added. Recordings for the last three days play and draw a spectrogram. There is no microphone, so Live shows nothing.
+
+`npm run check` type-checks the UI; `npm run build` runs it first and fails on any error. TypeScript is held at 5.9: `svelte-check` only has experimental support for TypeScript 7.
+
+## 5a. How the UI is put together
+
+Read these before building a screen. Each file starts with a comment saying how to use it.
+
+| File | What it gives you |
+|---|---|
+| `lib/router.svelte.ts` | The address after `#` decides the page (`#/species/live`, `#/bird/<sci>`, `#/detection/<id>`, `#/settings/local-birds`). `route.parts`, `href()`, `navigate()`, `replace()` for tabs, `back()`. Plain `<a href={href(...)}>` links work. The browser's Back button works. |
+| `lib/state.svelte.ts` | `app.status`, `app.today` (the device's date), `app.queue`, `app.alert`; `notify()` for the toast; `choice(sci, base)` for a bird's current choices; `setStarred`, `ignore`, `unignore`, `setSeen`, `setAside`, `addBird`, `deleteDetection`. All of them apply at once and offer Undo. |
+| `lib/load.svelte.ts` | `useLoad(() => get<T>(url), { on: [...] })`: loads, reloads when its inputs or the named server events change, keeps old data on screen meanwhile. Use it for every screen's data. |
+| `lib/api.ts` | `get/post/put/del`, the event stream, and the wording helpers: `pct`, `niceTime`, `niceDate`, `shortDate`, `lastHeard`, `niceWhen`, `hourLabel`. Use these so dates read the same everywhere. |
+| `lib/api/*.ts` | The response types, written by `cargo test`. |
+| `lib/*.svelte` | The shared components: `Tabs`, `SortMenu`, `Toast`, `Badge`, `BackButton`, `Card`, `Field`, `BirdPhoto`, `HeatGrid`, `ConfidenceBar`, `DetectionRow`, `FavoriteButton`, `IgnoreButton`, `Spectrogram`, `Icon`. |
+| `views/dev/Gallery.svelte` | Every shared component on one page at `#/dev`, only under `npm run dev`. Add to it when you add a component. |
+
+Rules for screens:
+
+- **Never keep your own copy of a bird's star, ignored or seen state.** Pass what your list said to `choice(sci, base)` or to `FavoriteButton`, and they follow every later change. A row for an ignored bird hides itself with `choice(sci).ignored`.
+- **Never call the star, ignore or seen addresses yourself.** Use the functions in `state.svelte.ts`.
+- **A screen's parts are direct children of the page**, stacked with the page's own gap. Do not wrap a screen in one outer `<div>` unless it needs its own layout (the desktop two-column Species).
+- **Tabs change the address with `replace()`**, pages you go *into* use a link or `navigate()`.
+- Screens marked `FOUNDATION STAND-IN` or `FOUNDATION VERSION` at the top are placeholders from task 2. The task named in that comment replaces them.
 
 ## 6. Task list
 
 One task per pull request. A task is done when its check passes and `cargo test` and `npm run build` are clean.
 
 1. **Server: data for the new screens.** *Done in the pull request that added this file.* Check: `cargo test` (73 tests).
-2. **UI foundation.** Convert `web/` to TypeScript (`main.ts`, `lib/api.ts`, `lib/spectro.ts`, `svelte-check` in `npm run build`). Hand-write types for the untyped calls listed above in `lib/api/legacy.ts`. Build the shell in `App.svelte`: the menu (bottom bar under 860 px wide, the breakpoint the first UI already uses; left drawer above), with the Collection number and the Settings `!`. Add `lib/state.svelte.ts`: one shared store for status, plus `star`, `ignore`, `seen`, `skip` actions that update the screen at once, show a toast with Undo, and call the API. Add the shared components with fixed inputs and placeholder drawing where needed: `Tabs`, `SortMenu`, `Toast`, `Badge`, `BackButton`, `Card`, `Field`, `BirdPhoto` (silhouette for now), `HeatGrid`, `ConfidenceBar`, `DetectionRow`, `FavoriteButton`, `IgnoreButton`, `Spectrogram`. Check: the five menu items switch between empty pages against the demo; star in one place shows in another without a reload.
-3. **Species.** `views/species/`: `Species.svelte` (tabs), `ActivityList.svelte`, `SpeciesRow.svelte`, `Live.svelte` (moved from the old view), `Ignored.svelte`; the detection page (`Detail.svelte`, kept). Remove `Today.svelte`. Check: section 2 "Species", line by line, against the demo, at 390 px and 1280 px wide.
-4. **Settings.** `views/settings/`: `Settings.svelte`, `LocalBirds.svelte`, `Device.svelte` (the old `Activity.svelte`, renamed: "Activity" now means the Species tab). The microphone problem card. Remove the notification switches from the mockup's Settings; keep the existing notification fields. Check: add a bird from Local birds and see it in the list with a plus; Save still works as before.
+2. **UI foundation.** *Done.* TypeScript, the menu shell with the Collection number and the Settings `!`, the router, the shared store, the loader and the shared components (section 5a). The old views still run inside the new shell where no new screen exists yet.
+3. **Species.** `views/species/`: `Species.svelte` (tabs, already there), `ActivityList.svelte`, `SpeciesRow.svelte`, `Ignored.svelte`; convert `Live.svelte` to TypeScript and drop its web-only wording for a plain "nothing to show"; rework `views/DetectionPage.svelte` to use `Spectrogram`, `FavoriteButton` and an "Open bird card" link, then delete `views/Detail.svelte` and `views/species/Today.svelte`. On a wide screen the detection shows beside the list instead of on its own page. Check: section 2 "Species", line by line, against the demo, at 390 px and 1280 px wide.
+4. **Settings.** `views/settings/`: convert `Settings.svelte` and `Device.svelte` (the old Activity view, already renamed) to TypeScript and fold `SettingsLinks.svelte` into the Settings screen; build `LocalBirds.svelte`. Keep the existing notification fields; the mockup's two notification switches are not built. Adding a bird from Local birds must not also star it: `POST /api/birds/add` does today, so give it a way not to. Check: add a bird from Local birds and see it in the list with a plus; Save still works as before.
 5. **Timeline.** `views/timeline/`: `Timeline.svelte`, `Day.svelte`, `Week.svelte`, `Month.svelte`. Check: section 2 "Timeline" against the demo; a month with no data draws an empty calendar.
 6. **Collection and the bird card.** `views/collection/`: `Collection.svelte`, `ConfirmQueue.svelte`, `BirdCard.svelte`. Check: Seen and Later each remove a bird from the queue and the menu number drops; Undo restores it.
 7. **Stats.** `views/stats/`: `Stats.svelte`, `TimeOfDay.svelte`, `TopBirds.svelte`, `NewBirds.svelte`. Check: the three tiles and charts agree with `GET /api/stats` for 7, 30 and 60 days.
@@ -103,6 +131,6 @@ One task per pull request. A task is done when its check passes and `cargo test`
 
 ## 7. Open points
 
-- The mockup is a private design file, not in this repository. Section 2 is its written form. Screenshots of each screen should be added under `docs/mockup/` before task 3.
+- The mockup is a private design file, not in this repository. Section 2 is its written form. Screenshots of each screen should be added under `docs/mockup/`; until then, a task that builds a screen needs someone who has seen the mockup to review it.
 - The Species row shows a small "last heard" time and no count. This was left as "good enough for now".
 - Text search over detections, per-detection notes, and a "best recordings" page exist in BirdNET-Pi and are not in this design (see `docs/FEATURE-MAP.md`).

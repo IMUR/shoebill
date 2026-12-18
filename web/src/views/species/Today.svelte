@@ -1,8 +1,8 @@
 <script>
   import { onMount } from 'svelte';
-  import { get, post, put, del, on, pct, niceDate } from '../lib/api.js';
-  import Icon from '../lib/Icon.svelte';
-  import Detail from './Detail.svelte';
+  import { get, post, put, del, on, pct, niceDate } from '../../lib/api';
+  import Icon from '../../lib/Icon.svelte';
+  import Detail from '../Detail.svelte';
 
   let { notify, webOnly = false } = $props();
 

@@ -1,7 +1,7 @@
 <script>
   import { onMount } from 'svelte';
-  import { get, on, bytes } from '../lib/api.js';
-  import Icon from '../lib/Icon.svelte';
+  import { get, on, bytes } from '../../lib/api';
+  import Icon from '../../lib/Icon.svelte';
 
   let { status, offline } = $props();
 

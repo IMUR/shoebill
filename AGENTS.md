@@ -6,7 +6,7 @@ Read `docs/HANDOFF.md` first: it says what has been verified, what has not, and 
 
 ```sh
 cargo test                                  # unit tests; keep them passing
-(cd web && npm ci && npm run build)         # UI -> web/dist (embedded into the binary)
+(cd web && npm ci && npm run build)         # type-check, then UI -> web/dist (embedded into the binary)
 cargo build                                 # debug binary; reads web/dist from disk at run time
 make pi                                     # static aarch64 release binary for the Pi
 dev/demo.sh web|full /path/to/snapshot      # run on a desktop from the development snapshot

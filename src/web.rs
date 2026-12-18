@@ -15,7 +15,7 @@ use axum::http::{header, HeaderValue, StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use base64::Engine;
 use futures_util::{Stream, StreamExt};
@@ -74,7 +74,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/timeline/month", get(screens::timeline_month))
         .route("/api/collection", get(screens::collection))
         .route("/api/stats", get(screens::stats))
-        .route("/api/detections/{id}", delete(delete_detection))
+        .route("/api/detections/{id}", get(screens::detection).delete(delete_detection))
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/location/preview", get(location_preview))
         .route("/api/activity", get(activity))
@@ -421,7 +421,8 @@ fn change_bird(app: &Arc<App>, sci: &str, after: BirdState, text: String) -> Api
     let com = app.names.common(sci);
     if before != after {
         app.log("bird", &text.replace("{}", &com), "");
-        app.publish("birds", &json!({ "sci": sci }));
+        // `state` lets every open screen show the change without asking again.
+        app.publish("birds", &json!({ "sci": sci, "state": after }));
         sync_legacy_lists(app);
     }
     Ok(Json(screens::BirdChange { sci: sci.to_string(), com, before, after, kind: screens::kind_of(app, sci, after) }))

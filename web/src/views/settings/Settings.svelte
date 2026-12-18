@@ -1,8 +1,8 @@
 <script>
   import { onMount } from 'svelte';
-  import { get, put, pct } from '../lib/api.js';
-  import { rescore } from '../lib/spectro.js';
-  import Icon from '../lib/Icon.svelte';
+  import { get, put, pct } from '../../lib/api';
+  import { rescore } from '../../lib/spectro';
+  import Icon from '../../lib/Icon.svelte';
 
   // Nothing here reaches the device until Save. `dirty` and `effects` are
   // handed up so the header chip and the leave-page dialog can use them.
