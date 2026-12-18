@@ -1,8 +1,8 @@
 <script>
   import { onMount } from 'svelte';
-  import { get, on, pct } from '../lib/api.js';
-  import { LiveSpectrogram } from '../lib/spectro.js';
-  import Icon from '../lib/Icon.svelte';
+  import { get, on, pct } from '../../lib/api';
+  import { LiveSpectrogram } from '../../lib/spectro';
+  import Icon from '../../lib/Icon.svelte';
 
   let { status } = $props();
 

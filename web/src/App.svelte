@@ -1,177 +1,187 @@
-<script>
+<script lang="ts">
+  // The frame around every screen: the menu (a bar along the bottom on a
+  // phone, a column on the left on a wider screen), the header, the toast,
+  // and the choice of which screen to show for the current address.
   import { onMount } from 'svelte';
-  import { get, on } from './lib/api.js';
-  import Today from './views/Today.svelte';
-  import Live from './views/Live.svelte';
-  import Settings from './views/Settings.svelte';
-  import Activity from './views/Activity.svelte';
+  import BackButton from './lib/BackButton.svelte';
+  import Badge from './lib/Badge.svelte';
+  import Toast from './lib/Toast.svelte';
+  import { href, navigate, route, setGuard, startRouter, type Section } from './lib/router.svelte';
+  import { app, notify, startApp } from './lib/state.svelte';
+  import DetectionPage from './views/DetectionPage.svelte';
+  import BirdCard from './views/collection/BirdCard.svelte';
+  import Collection from './views/collection/Collection.svelte';
+  import Device from './views/settings/Device.svelte';
+  import LocalBirds from './views/settings/LocalBirds.svelte';
+  import Settings from './views/settings/Settings.svelte';
+  import SettingsLinks from './views/settings/SettingsLinks.svelte';
+  import Species from './views/species/Species.svelte';
+  import Stats from './views/stats/Stats.svelte';
+  import Timeline from './views/timeline/Timeline.svelte';
 
-  const TABS = [
-    ['today', 'Today'],
-    ['live', 'Live'],
+  const MENU: [Section, string][] = [
+    ['species', 'Species'],
+    ['timeline', 'Timeline'],
+    ['collection', 'Collection'],
+    ['stats', 'Stats'],
     ['settings', 'Settings'],
-    ['activity', 'Activity'],
   ];
 
-  let tab = $state('today');
-  let status = $state(null);
-  let offline = $state('');
-  let toast = $state(null);
+  // Settings is the one screen with unsaved work. These three are handed up
+  // from it so the header and the leave dialog can use them.
+  let settings = $state<{ save: () => Promise<boolean>; revert: () => void } | null>(null);
   let dirty = $state(0);
-  let effects = $state([]);
+  let effects = $state<string[]>([]);
   let drop = $state(false);
-  let leaveTo = $state(null);
-  let settings = $state(null);
-  let toastTimer;
+  let leaveTo = $state<string[] | null>(null);
 
-  function notify(text, undo = null) {
-    clearTimeout(toastTimer);
-    toast = { text, undo };
-    toastTimer = setTimeout(() => (toast = null), undo ? 5000 : 2800);
-  }
+  let page = $derived(route.parts[0]);
+  let sub = $derived(route.parts[1] ?? '');
+  let onSettingsForm = $derived(page === 'settings' && !sub);
 
-  async function runUndo() {
-    const undo = toast?.undo;
-    toast = null;
-    clearTimeout(toastTimer);
-    if (!undo) return;
-    try {
-      await undo();
-    } catch (e) {
-      notify(e.message);
-    }
-  }
+  // Loaded only while developing: a page showing every shared component.
+  const gallery = import.meta.env.DEV ? import('./views/dev/Gallery.svelte') : null;
 
-  async function loadStatus() {
-    try {
-      status = await get('/api/status');
-      offline = '';
-      document.title = status.site;
-    } catch (e) {
-      offline = e.message === 'Failed to fetch' ? 'Cannot reach shoebill' : e.message;
-    }
-  }
+  let pageTitle = $derived(
+    page === 'bird'
+      ? 'Bird card'
+      : page === 'detection'
+        ? 'Detection'
+        : page === 'settings' && sub === 'local-birds'
+          ? 'Local birds'
+          : page === 'settings' && sub === 'device'
+            ? 'Device'
+            : (MENU.find((m) => m[0] === route.section)?.[1] ?? ''),
+  );
+  let place = $derived(app.status?.place ? app.status.place.split(',')[0] : '');
+  let statusLine = $derived(place && !app.offline ? `${app.statusText} · ${place}` : app.statusText);
+  let today = new Date().toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
 
   onMount(() => {
-    loadStatus();
-    const timer = setInterval(loadStatus, 5000);
-    const off = on('settings', loadStatus);
+    const stopRouter = startRouter();
+    const stopApp = startApp();
     return () => {
-      clearInterval(timer);
-      off();
+      stopRouter();
+      stopApp();
     };
   });
 
   // Leaving Settings with unsaved changes is the one place a dialog appears.
-  function go(next) {
-    drop = false;
-    if (tab === 'settings' && next !== 'settings' && dirty > 0) {
-      leaveTo = next;
-      return;
+  $effect(() => {
+    if (onSettingsForm && dirty > 0) {
+      setGuard((to) => {
+        if (to[0] === 'settings' && !to[1]) return true;
+        drop = false;
+        leaveTo = to;
+        return false;
+      });
+      return () => setGuard(null);
     }
-    tab = next;
-  }
+  });
   async function saveAndGo() {
     const next = leaveTo;
     leaveTo = null;
-    if (await settings.save()) tab = next;
-  }
-  function discardAndGo() {
-    settings.revert();
-    tab = leaveTo;
-    leaveTo = null;
-  }
-  function beforeUnload(e) {
-    if (dirty > 0) {
-      e.preventDefault();
-      e.returnValue = '';
+    if (next && (await settings?.save())) {
+      setGuard(null);
+      navigate(...next);
     }
   }
-
-  let pageTitle = $derived(TABS.find((t) => t[0] === tab)[1]);
-  let statusText = $derived(
-    offline
-      ? offline
-      : !status
-        ? 'Connecting…'
-        : status.mode === 'web-only'
-          ? 'Showing saved detections'
-          : status.listening
-            ? 'Listening'
-            : status.problem || 'Starting',
-  );
-  let statusColor = $derived(offline ? 'var(--red)' : status?.listening ? 'var(--teal)' : status?.mode === 'web-only' ? 'var(--dim)' : 'var(--amber)');
-  let place = $derived(status?.place ? status.place.split(',')[0] : '');
-  let statusLine = $derived(place && !offline ? `${statusText} · ${place}` : statusText);
-  let today = new Date().toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
+  function discardAndGo() {
+    const next = leaveTo;
+    leaveTo = null;
+    settings?.revert();
+    setGuard(null);
+    if (next) navigate(...next);
+  }
+  function beforeUnload(e: BeforeUnloadEvent) {
+    if (dirty > 0) e.preventDefault();
+  }
 </script>
 
 <svelte:window onbeforeunload={beforeUnload} />
 
+{#snippet menu()}
+  {#each MENU as [id, label] (id)}
+    <a href={href(id)} class:on={route.section === id} aria-current={route.section === id ? 'page' : undefined}>
+      <span class="item">
+        {label}
+        {#if id === 'collection' && app.queue > 0}
+          <span class="mark"><Badge value={app.queue} label={app.queue === 1 ? '1 new bird to confirm' : `${app.queue} new birds to confirm`} /></span>
+        {/if}
+        {#if id === 'settings' && app.alert}
+          <span class="mark"><Badge value="!" tone="red" label="The device is not listening" /></span>
+        {/if}
+      </span>
+    </a>
+  {/each}
+{/snippet}
+
+{#snippet state()}
+  <div class="brand">{app.status?.site ?? 'shoebill'}</div>
+  <div class="state"><span class="dot" style:background={app.statusColor}></span><span>{statusLine}</span></div>
+{/snippet}
+
 <div class="shell">
   <aside class="side">
-    <div class="brand">{status?.site ?? 'shoebill'}</div>
-    <div class="state"><span class="dot" style:background={statusColor}></span><span>{statusLine}</span></div>
-    <nav aria-label="Sections">
-      {#each TABS as [id, label] (id)}
-        <button class:on={tab === id} aria-current={tab === id ? 'page' : undefined} onclick={() => go(id)}>{label}</button>
-      {/each}
-    </nav>
+    {@render state()}
+    <nav aria-label="Sections">{@render menu()}</nav>
   </aside>
 
   <div class="main">
     <header class="top">
-      <div class="phone-brand">
-        <div class="brand">{status?.site ?? 'shoebill'}</div>
-        <div class="state"><span class="dot" style:background={statusColor}></span><span>{statusLine}</span></div>
-      </div>
+      <div class="phone-brand">{@render state()}</div>
       <h1 class="page-title">{pageTitle}</h1>
       <div class="grow"></div>
-      {#if dirty > 0 && tab === 'settings'}
+      {#if dirty > 0 && onSettingsForm}
         <button class="chip" aria-expanded={drop} onclick={() => (drop = !drop)}>{dirty} unsaved</button>
       {:else}
         <div class="mono tiny muted">{today}</div>
       {/if}
     </header>
 
-    {#if drop && dirty > 0 && tab === 'settings'}
+    {#if drop && dirty > 0 && onSettingsForm}
       <div class="drop">
         <div class="label">Saving will</div>
         {#each effects as e (e)}
           <div class="row small" style="align-items: flex-start"><span class="amber">●</span><span>{e}</span></div>
         {/each}
         <div class="row" style="margin-top: 4px">
-          <button class="btn grow" onclick={() => { settings.revert(); drop = false; }}>Revert</button>
-          <button class="btn primary grow" onclick={async () => { await settings.save(); drop = false; }}>Save</button>
+          <button class="btn grow" onclick={() => { settings?.revert(); drop = false; }}>Revert</button>
+          <button class="btn primary grow" onclick={async () => { await settings?.save(); drop = false; }}>Save</button>
         </div>
       </div>
     {/if}
 
     <main class="scroll">
-      {#if tab === 'today'}
-        <Today {notify} webOnly={status?.mode === 'web-only'} />
-      {:else if tab === 'live'}
-        <Live {status} />
-      {:else if tab === 'settings'}
+      {#if page === 'bird' && sub}
+        {#key sub}<BirdCard sci={sub} />{/key}
+      {:else if page === 'detection' && sub}
+        {#key sub}<DetectionPage id={Number(sub)} />{/key}
+      {:else if page === 'timeline'}
+        <Timeline />
+      {:else if page === 'collection'}
+        <Collection />
+      {:else if page === 'stats'}
+        <Stats />
+      {:else if page === 'settings' && sub === 'local-birds'}
+        <LocalBirds />
+      {:else if page === 'settings' && sub === 'device'}
+        <BackButton fallback={['settings']} />
+        <Device status={app.status} offline={app.offline} />
+      {:else if page === 'settings'}
+        <SettingsLinks />
         <Settings bind:this={settings} bind:dirty bind:effects {notify} />
+      {:else if page === 'dev' && gallery}
+        {#await gallery then { default: Gallery }}<Gallery />{/await}
       {:else}
-        <Activity {status} {offline} />
+        <Species />
       {/if}
     </main>
   </div>
 
-  <nav class="tabs" aria-label="Sections">
-    {#each TABS as [id, label] (id)}
-      <button class:on={tab === id} aria-current={tab === id ? 'page' : undefined} onclick={() => go(id)}>{label}</button>
-    {/each}
-  </nav>
+  <nav class="tabs" aria-label="Sections">{@render menu()}</nav>
 
-  {#if toast}
-    <div class="toast" role="status">
-      <span>{toast.text}</span>
-      {#if toast.undo}<button onclick={runUndo}>Undo</button>{/if}
-    </div>
-  {/if}
+  <Toast />
 
   {#if leaveTo}
     <div class="veil">
@@ -197,13 +207,17 @@
   .page-title { display: none; font-size: 22px; font-weight: 600; }
   .chip { min-height: 32px; padding: 0 12px; border-radius: 99px; background: var(--amber); color: #101518; font-weight: 600; font-size: 13px; }
   .drop { position: absolute; top: 58px; right: 12px; left: 12px; z-index: 5; background: var(--card); border: 1px solid var(--edge); border-radius: 16px; padding: 14px; display: flex; flex-direction: column; gap: 8px; box-shadow: 0 12px 32px #0008; }
-  .scroll { flex: 1; overflow-y: auto; padding: 6px 16px 24px; display: flex; flex-direction: column; gap: 16px; }
-  .tabs { height: calc(64px + env(safe-area-inset-bottom)); padding-bottom: env(safe-area-inset-bottom); background: var(--deep); border-top: 1px solid var(--line); display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); flex: none; }
-  .tabs button { font-size: 13px; color: var(--muted); box-shadow: inset 0 2px 0 transparent; }
-  .tabs button.on { color: var(--amber); font-weight: 600; box-shadow: inset 0 2px 0 var(--amber); }
-  .toast { position: absolute; left: 50%; bottom: calc(84px + env(safe-area-inset-bottom)); transform: translateX(-50%); background: var(--teal); color: #0b1a1a; font-weight: 500; padding: 0 6px 0 16px; min-height: 44px; border-radius: 99px; font-size: 14px; display: flex; align-items: center; gap: 4px; max-width: calc(100% - 24px); z-index: 20; }
-  .toast span { padding-right: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .toast button { font-weight: 700; text-decoration: underline; min-height: 44px; padding: 0 12px; color: #0b1a1a; }
+  .scroll { flex: 1; overflow-y: auto; padding: 6px 16px 24px; display: flex; flex-direction: column; gap: 12px; }
+  /* Screens stack their parts here. A part keeps its own height: without this, a card (overflow: hidden) is squeezed when the page is taller than the window. */
+  .scroll > :global(*) { flex-shrink: 0; }
+
+  .tabs { height: calc(64px + env(safe-area-inset-bottom)); padding-bottom: env(safe-area-inset-bottom); background: var(--deep); border-top: 1px solid var(--line); display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); flex: none; }
+  .tabs a { display: flex; align-items: center; justify-content: center; font-size: 13px; color: var(--muted); text-decoration: none; box-shadow: inset 0 2px 0 transparent; }
+  .tabs a.on { color: var(--amber); font-weight: 600; box-shadow: inset 0 2px 0 var(--amber); }
+  .item { position: relative; display: inline-flex; align-items: center; gap: 8px; }
+  .tabs .mark { position: absolute; top: -10px; right: -16px; display: flex; }
+  .mark { display: flex; }
+
   .veil { position: absolute; inset: 0; background: #080b0dcc; display: flex; align-items: flex-end; justify-content: center; padding: 16px; z-index: 30; }
   .dialog { width: 100%; max-width: 420px; background: var(--card); border-radius: 20px; padding: 20px; display: flex; flex-direction: column; gap: 10px; }
 
@@ -213,14 +227,13 @@
     .side .brand { padding: 0 10px; font-size: 20px; }
     .side .state { padding: 0 10px 18px; font-size: 13px; }
     .side nav { display: flex; flex-direction: column; gap: 4px; }
-    .side nav button { min-height: 44px; border-radius: 10px; text-align: left; padding: 0 12px; color: var(--soft); }
-    .side nav button.on { background: var(--amber-bg); color: var(--amber); font-weight: 600; }
+    .side nav a { min-height: 44px; border-radius: 10px; display: flex; align-items: center; padding: 0 12px; color: var(--soft); text-decoration: none; }
+    .side nav a.on { background: var(--amber-bg); color: var(--amber); font-weight: 600; }
     .tabs, .phone-brand { display: none; }
     .page-title { display: block; }
     .top { padding: 22px 32px 14px; border-bottom: 1px solid var(--line); }
-    .scroll { padding: 24px 32px 48px; gap: 20px; }
+    .scroll { padding: 24px 32px 48px; gap: 16px; }
     .drop { left: auto; width: 360px; top: 70px; right: 32px; }
-    .toast { bottom: 32px; }
     .veil { align-items: center; }
   }
 </style>
