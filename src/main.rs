@@ -12,6 +12,9 @@ mod names;
 mod notify;
 mod pipeline;
 mod rules;
+mod seed;
+#[cfg(test)]
+mod testkit;
 mod tls;
 mod web;
 mod worker;
@@ -20,9 +23,7 @@ use anyhow::{bail, Context, Result};
 use app::App;
 use config::Config;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::Instant;
-use tokio::sync::{broadcast, Notify};
+use std::sync::Arc;
 
 const USAGE: &str = "shoebill - bird-identification appliance server
 
@@ -43,6 +44,9 @@ USAGE:
                                       shoebill set capture.enabled=true server.listen=0.0.0.0:80
   shoebill journal-mode wal|delete|show [--config PATH]
                                       change how birds.db is journaled
+  shoebill seed-demo --data-dir DIR [--listen ADDR:PORT]
+                                      for development: fill DIR (new, empty, or an earlier
+                                      demo) with made-up birds, recordings and a config
   shoebill version
 
 The config file defaults to /etc/shoebill/shoebill.toml (or $SHOEBILL_CONFIG).";
@@ -118,6 +122,7 @@ fn main() {
         "import-birdnet" => import_birdnet(&args),
         "journal-mode" => journal_mode(&args),
         "set" => set(&args),
+        "seed-demo" => seed_demo(&args),
         "selftest" => selftest(&args),
         "check" => runtime().block_on(check::run(&args.config)),
         "run" => runtime().block_on(run(&args)),
@@ -219,6 +224,17 @@ fn set(args: &Args) -> Result<()> {
     Ok(())
 }
 
+fn seed_demo(args: &Args) -> Result<()> {
+    let Some(dir) = &args.data_dir else {
+        bail!("seed-demo needs --data-dir\n\n{USAGE}");
+    };
+    let now = chrono::Local::now();
+    let config = seed::write_demo(dir, now.date_naive(), chrono::Timelike::hour(&now), args.listen.as_deref())?;
+    println!("Wrote made-up birds to {}", dir.display());
+    println!("Next: shoebill run --config {}", config.display());
+    Ok(())
+}
+
 fn journal_mode(args: &Args) -> Result<()> {
     let cfg = Config::load(&args.config)?;
     let db = db::Db::open(&cfg.paths.birds_db, &cfg.shoebill_db(), false, false)?;
@@ -254,27 +270,22 @@ async fn run(args: &Args) -> Result<()> {
         tracing::warn!("clips.format is {} but ffmpeg is missing: clips will be wav", cfg.clips.format);
     }
 
-    let (bus, _) = broadcast::channel(256);
-    let (live, _) = broadcast::channel(64);
-    let app = Arc::new(App {
-        cfg: RwLock::new(cfg.clone()),
-        cfg_path: args.config.clone(),
-        db,
-        names,
-        bus,
-        live,
-        ring: Mutex::new(app::Ring::new()),
-        status: Mutex::new(app::Status::default()),
-        species: RwLock::new(app::Species::default()),
-        worker: OnceLock::new(),
-        restart_capture: Notify::new(),
-        refresh_species: Notify::new(),
-        last_hearing: Mutex::new(None),
-        session: app::random_token(),
-        https: std::sync::atomic::AtomicBool::new(false),
-        started: Instant::now(),
-        ffmpeg,
-    });
+    let app = Arc::new(App::new(cfg.clone(), args.config.clone(), db, names, ffmpeg));
+    if !cfg.worker.enabled {
+        // Only a folder made by `shoebill seed-demo` has this file.
+        seed::load_demo_species(&app);
+    }
+
+    {
+        // Read the per-bird summary once now, off to the side, so the first
+        // page a browser asks for does not have to wait for it.
+        let app = app.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = app.db.species_summaries() {
+                tracing::warn!("could not summarise the saved birds: {e:#}");
+            }
+        });
+    }
 
     if cfg.worker.enabled {
         let _ = app.worker.set(worker::spawn(app.clone()));

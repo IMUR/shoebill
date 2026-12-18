@@ -1,4 +1,9 @@
 //! HTTP: the JSON API, live events, live audio, clips and the embedded UI.
+//!
+//! The newer screens (Species, Timeline, Collection, Stats, Local birds) get
+//! their data from `web/screens.rs`, where every response is a named struct.
+
+mod screens;
 
 use crate::app::{self, App, LIVE_RATE};
 use crate::db::{BirdState, Detection};
@@ -57,6 +62,18 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/birds/ignore", post(ignore))
         .route("/api/birds/add", post(add))
         .route("/api/birds/state", put(set_state))
+        .route("/api/birds/seen", post(screens::seen))
+        .route("/api/birds/skip", post(screens::skip))
+        .route("/api/birds/local", get(screens::local_birds))
+        .route("/api/birds/detections", get(screens::bird_detections))
+        .route("/api/birds/card", get(screens::bird_card))
+        .route("/api/species", get(screens::species))
+        .route("/api/species/ignored", get(screens::ignored))
+        .route("/api/timeline/day", get(screens::timeline_day))
+        .route("/api/timeline/week", get(screens::timeline_week))
+        .route("/api/timeline/month", get(screens::timeline_month))
+        .route("/api/collection", get(screens::collection))
+        .route("/api/stats", get(screens::stats))
         .route("/api/detections/{id}", delete(delete_detection))
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/location/preview", get(location_preview))
@@ -171,6 +188,7 @@ fn valid_date(s: &str) -> bool {
 // ---- status ----------------------------------------------------------------
 
 async fn status(State(app): S) -> Json<Value> {
+    let queue = screens::queue_count_off_thread(app.clone()).await;
     let cfg = app.cfg();
     let st = app.status.lock().unwrap().clone();
     let silent_for = st.last_audio.map(|t| t.elapsed().as_secs());
@@ -212,6 +230,7 @@ async fn status(State(app): S) -> Json<Value> {
         "today": app::today(),
         "uptime_seconds": app.started.elapsed().as_secs(),
         "total_detections": app.db.total_detections(),
+        "queue": queue,
     }))
 }
 
@@ -382,6 +401,8 @@ struct BirdReq {
     starred: Option<bool>,
     ignored: Option<bool>,
     added: Option<bool>,
+    seen: Option<bool>,
+    skipped: Option<bool>,
 }
 
 fn check_bird(app: &App, sci: &str) -> Api<()> {
@@ -394,7 +415,7 @@ fn check_bird(app: &App, sci: &str) -> Api<()> {
     Ok(())
 }
 
-fn change_bird(app: &Arc<App>, sci: &str, after: BirdState, text: String) -> Api<Json<Value>> {
+fn change_bird(app: &Arc<App>, sci: &str, after: BirdState, text: String) -> Api<Json<screens::BirdChange>> {
     let before = app.db.bird_state(sci);
     app.db.set_bird_state(sci, after, &app::now_ts())?;
     let com = app.names.common(sci);
@@ -403,10 +424,10 @@ fn change_bird(app: &Arc<App>, sci: &str, after: BirdState, text: String) -> Api
         app.publish("birds", &json!({ "sci": sci }));
         sync_legacy_lists(app);
     }
-    Ok(Json(json!({ "sci": sci, "com": com, "before": before, "after": after, "kind": kind(app, sci, after) })))
+    Ok(Json(screens::BirdChange { sci: sci.to_string(), com, before, after, kind: screens::kind_of(app, sci, after) }))
 }
 
-async fn star(State(app): S, Json(r): Json<BirdReq>) -> Api<Json<Value>> {
+async fn star(State(app): S, Json(r): Json<BirdReq>) -> Api<Json<screens::BirdChange>> {
     check_bird(&app, &r.sci)?;
     let mut s = app.db.bird_state(&r.sci);
     s.starred = r.on.unwrap_or(true);
@@ -414,7 +435,7 @@ async fn star(State(app): S, Json(r): Json<BirdReq>) -> Api<Json<Value>> {
     change_bird(&app, &r.sci, s, text.into())
 }
 
-async fn ignore(State(app): S, Json(r): Json<BirdReq>) -> Api<Json<Value>> {
+async fn ignore(State(app): S, Json(r): Json<BirdReq>) -> Api<Json<screens::BirdChange>> {
     check_bird(&app, &r.sci)?;
     let mut s = app.db.bird_state(&r.sci);
     let on = r.on.unwrap_or(true);
@@ -436,7 +457,7 @@ async fn ignore(State(app): S, Json(r): Json<BirdReq>) -> Api<Json<Value>> {
     change_bird(&app, &r.sci, s, text.into())
 }
 
-async fn add(State(app): S, Json(r): Json<BirdReq>) -> Api<Json<Value>> {
+async fn add(State(app): S, Json(r): Json<BirdReq>) -> Api<Json<screens::BirdChange>> {
     check_bird(&app, &r.sci)?;
     let mut s = app.db.bird_state(&r.sci);
     s.ignored = false;
@@ -447,10 +468,19 @@ async fn add(State(app): S, Json(r): Json<BirdReq>) -> Api<Json<Value>> {
     change_bird(&app, &r.sci, s, "You added {} and starred it".into())
 }
 
-/// Sets a bird's choices exactly; the UI uses it for Undo.
-async fn set_state(State(app): S, Json(r): Json<BirdReq>) -> Api<Json<Value>> {
+/// Sets a bird's choices exactly; the UI uses it for Undo. A choice that is
+/// left out of the request stays as it is, except the first three, which an
+/// older UI always sends and which default to off.
+async fn set_state(State(app): S, Json(r): Json<BirdReq>) -> Api<Json<screens::BirdChange>> {
     check_bird(&app, &r.sci)?;
-    let s = BirdState { starred: r.starred.unwrap_or(false), ignored: r.ignored.unwrap_or(false), added: r.added.unwrap_or(false) };
+    let now = app.db.bird_state(&r.sci);
+    let s = BirdState {
+        starred: r.starred.unwrap_or(false),
+        ignored: r.ignored.unwrap_or(false),
+        added: r.added.unwrap_or(false),
+        seen: r.seen.unwrap_or(now.seen),
+        skipped: r.skipped.unwrap_or(now.skipped),
+    };
     change_bird(&app, &r.sci, s, "You undid a change to {}".into())
 }
 

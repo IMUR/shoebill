@@ -3,21 +3,42 @@
 //! birds.db    detections, in BirdNET-Pi's exact table layout, so an existing
 //!             database is used in place and the old UI can still read it.
 //! shoebill.db everything the old layout has no room for: per-bird choices
-//!             (star, ignore, added), rejected hits with the reason, and a
-//!             plain-language activity log.
+//!             (star, ignore, added, seen, set aside), rejected hits with the
+//!             reason, a plain-language activity log, and a few named values.
+//!
+//! The rollups the Species, Timeline, Collection and Stats screens read are
+//! in `db/rollups.rs`.
+
+mod rollups;
+pub use rollups::{BirdHourCount, SpeciesSummary};
 
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
 pub struct Db {
     birds: Mutex<Connection>,
+    /// A second, read-only connection to birds.db, used by the rollups, so a
+    /// slow read for a screen never makes the pipeline wait to save a
+    /// detection. Only when the file is in WAL mode, where a reader and the
+    /// writer do not block each other; otherwise the rollups share `birds`.
+    reader: Mutex<Option<Connection>>,
     state: Mutex<Connection>,
+    /// The per-bird summary, kept between requests. See `db/rollups.rs`.
+    summaries: Mutex<Option<rollups::SummaryCache>>,
+    /// Set when a change made here could not be applied to `summaries`.
+    summaries_stale: AtomicBool,
+    #[cfg(test)]
+    pub(crate) summary_scans: std::sync::atomic::AtomicU32,
 }
+
+// Lock order, wherever more than one is held: summaries, reader, birds.
+// Saving a detection takes `birds` alone, lets go, then only *tries* `summaries`.
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Detection {
@@ -48,11 +69,24 @@ pub struct NewDetection {
     pub file: String,
 }
 
+/// What you have chosen for one bird. A bird with no choices has no row.
 #[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 pub struct BirdState {
     pub starred: bool,
     pub ignored: bool,
     pub added: bool,
+    /// You have seen this bird yourself, so it shows in colour in the collection.
+    pub seen: bool,
+    /// You tapped Later on it in the new-birds queue.
+    pub skipped: bool,
+}
+
+const STATE_COLS: &str = "starred, ignored, added, seen, skipped";
+
+fn state_row(r: &rusqlite::Row, first: usize) -> rusqlite::Result<BirdState> {
+    let on = |i: usize| -> rusqlite::Result<bool> { Ok(r.get::<_, i64>(first + i)? != 0) };
+    Ok(BirdState { starred: on(0)?, ignored: on(1)?, added: on(2)?, seen: on(3)?, skipped: on(4)? })
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -134,6 +168,20 @@ impl Db {
             }
         }
 
+        let mode: String = birds.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+        let reader = if mode.eq_ignore_ascii_case("wal") {
+            let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI;
+            match Connection::open_with_flags(birds_path, flags).and_then(|c| c.busy_timeout(Duration::from_secs(5)).map(|_| c)) {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    tracing::warn!("no second connection to {}: {e}; screens will share the main one", birds_path.display());
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         let state = Connection::open(state_path)
             .with_context(|| format!("cannot open {}", state_path.display()))?;
         state.busy_timeout(Duration::from_secs(5))?;
@@ -159,9 +207,40 @@ impl Db {
                ts TEXT NOT NULL,
                kind TEXT NOT NULL,
                text TEXT NOT NULL,
-               detail TEXT NOT NULL DEFAULT '');",
+               detail TEXT NOT NULL DEFAULT '');
+             CREATE TABLE IF NOT EXISTS meta (
+               key TEXT PRIMARY KEY,
+               value TEXT NOT NULL);",
         )?;
-        Ok(Db { birds: Mutex::new(birds), state: Mutex::new(state) })
+        // Columns added after the first release. An older shoebill still reads
+        // and writes this table correctly with them present.
+        let mut have: Vec<String> = Vec::new();
+        {
+            let mut st = state.prepare("SELECT name FROM pragma_table_info('birds')")?;
+            for name in st.query_map([], |r| r.get::<_, String>(0))? {
+                have.push(name?);
+            }
+        }
+        for col in ["seen", "skipped"] {
+            if !have.iter().any(|c| c == col) {
+                state.execute_batch(&format!("ALTER TABLE birds ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0"))?;
+            }
+        }
+        // The new-birds queue starts on the day this version first runs, so an
+        // existing database does not open with every bird waiting in it.
+        state.execute(
+            "INSERT OR IGNORE INTO meta (key, value) VALUES ('queue_since', ?1)",
+            [chrono::Local::now().format("%Y-%m-%d").to_string()],
+        )?;
+        Ok(Db {
+            birds: Mutex::new(birds),
+            reader: Mutex::new(reader),
+            state: Mutex::new(state),
+            summaries: Mutex::new(None),
+            summaries_stale: AtomicBool::new(false),
+            #[cfg(test)]
+            summary_scans: Default::default(),
+        })
     }
 
     pub fn has_detections_table(&self) -> bool {
@@ -176,12 +255,31 @@ impl Db {
     // ---- detections -------------------------------------------------------
 
     pub fn insert_detection(&self, d: &NewDetection) -> Result<i64> {
-        let c = self.birds.lock().unwrap();
-        c.execute(
-            "INSERT INTO detections VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            params![d.date, d.time, d.sci, d.com, d.confidence, d.lat, d.lon, d.cutoff, d.week, d.sens, d.overlap, d.file],
-        )?;
-        Ok(c.last_insert_rowid())
+        let id = {
+            let c = self.birds.lock().unwrap();
+            c.execute(
+                "INSERT INTO detections VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![d.date, d.time, d.sci, d.com, d.confidence, d.lat, d.lon, d.cutoff, d.week, d.sens, d.overlap, d.file],
+            )?;
+            c.last_insert_rowid()
+        };
+        self.note_insert(id, d);
+        Ok(id)
+    }
+
+    /// Many rows at once, in one transaction. Used for demo data.
+    pub fn insert_detections(&self, rows: &[NewDetection]) -> Result<()> {
+        let mut c = self.birds.lock().unwrap();
+        let tx = c.transaction()?;
+        {
+            let mut st = tx.prepare("INSERT INTO detections VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)")?;
+            for d in rows {
+                st.execute(params![d.date, d.time, d.sci, d.com, d.confidence, d.lat, d.lon, d.cutoff, d.week, d.sens, d.overlap, d.file])?;
+            }
+        }
+        tx.commit()?;
+        self.summaries_stale.store(true, Ordering::Release);
+        Ok(())
     }
 
     pub fn detections_on(&self, date: &str) -> Result<Vec<Detection>> {
@@ -205,7 +303,9 @@ impl Db {
 
     pub fn delete_detection(&self, id: i64) -> Result<bool> {
         let c = self.birds.lock().unwrap();
-        Ok(c.execute("DELETE FROM detections WHERE rowid = ?1", [id])? > 0)
+        let gone = c.execute("DELETE FROM detections WHERE rowid = ?1", [id])? > 0;
+        self.summaries_stale.store(true, Ordering::Release);
+        Ok(gone)
     }
 
     pub fn days(&self, limit: u32) -> Result<Vec<Day>> {
@@ -240,6 +340,11 @@ impl Db {
     }
 
     pub fn birds_journal_mode(&self, mode: Option<&str>) -> Result<String> {
+        let mut reader = self.reader.lock().unwrap();
+        if mode.is_some() {
+            // The mode can only change while nothing else has the file open.
+            *reader = None;
+        }
         let c = self.birds.lock().unwrap();
         let sql = match mode {
             Some("wal") => "PRAGMA journal_mode=WAL",
@@ -254,13 +359,8 @@ impl Db {
     pub fn bird_states(&self) -> HashMap<String, BirdState> {
         let c = self.state.lock().unwrap();
         let mut out = HashMap::new();
-        if let Ok(mut st) = c.prepare("SELECT sci, starred, ignored, added FROM birds") {
-            let rows = st.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    BirdState { starred: r.get::<_, i64>(1)? != 0, ignored: r.get::<_, i64>(2)? != 0, added: r.get::<_, i64>(3)? != 0 },
-                ))
-            });
+        if let Ok(mut st) = c.prepare(&format!("SELECT sci, {STATE_COLS} FROM birds")) {
+            let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, state_row(r, 1)?)));
             if let Ok(rows) = rows {
                 for row in rows.flatten() {
                     out.insert(row.0, row.1);
@@ -272,13 +372,11 @@ impl Db {
 
     pub fn bird_state(&self, sci: &str) -> BirdState {
         let c = self.state.lock().unwrap();
-        c.query_row("SELECT starred, ignored, added FROM birds WHERE sci = ?1", [sci], |r| {
-            Ok(BirdState { starred: r.get::<_, i64>(0)? != 0, ignored: r.get::<_, i64>(1)? != 0, added: r.get::<_, i64>(2)? != 0 })
-        })
-        .optional()
-        .ok()
-        .flatten()
-        .unwrap_or_default()
+        c.query_row(&format!("SELECT {STATE_COLS} FROM birds WHERE sci = ?1"), [sci], |r| state_row(r, 0))
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or_default()
     }
 
     pub fn set_bird_state(&self, sci: &str, s: BirdState, now: &str) -> Result<()> {
@@ -287,12 +385,31 @@ impl Db {
             c.execute("DELETE FROM birds WHERE sci = ?1", [sci])?;
         } else {
             c.execute(
-                "INSERT INTO birds (sci, starred, ignored, added, updated) VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(sci) DO UPDATE SET starred = ?2, ignored = ?3, added = ?4, updated = ?5",
-                params![sci, s.starred as i64, s.ignored as i64, s.added as i64, now],
+                "INSERT INTO birds (sci, starred, ignored, added, seen, skipped, updated) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(sci) DO UPDATE SET starred = ?2, ignored = ?3, added = ?4, seen = ?5, skipped = ?6, updated = ?7",
+                params![sci, s.starred as i64, s.ignored as i64, s.added as i64, s.seen as i64, s.skipped as i64, now],
             )?;
         }
         Ok(())
+    }
+
+    // ---- named values -----------------------------------------------------
+
+    pub fn meta(&self, key: &str) -> Option<String> {
+        let c = self.state.lock().unwrap();
+        c.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0)).optional().ok().flatten()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        let c = self.state.lock().unwrap();
+        c.execute("INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2", params![key, value])?;
+        Ok(())
+    }
+
+    /// Birds first heard on or after this day wait in the new-birds queue.
+    pub fn queue_since(&self) -> String {
+        self.meta("queue_since").unwrap_or_default()
     }
 
     // ---- rejected hits ----------------------------------------------------
@@ -382,7 +499,7 @@ mod tests {
         assert_eq!(rows[0].id, id);
         assert_eq!(db.days(10).unwrap()[0].species, 1);
 
-        let s = BirdState { starred: true, ignored: false, added: true };
+        let s = BirdState { starred: true, added: true, seen: true, ..BirdState::default() };
         db.set_bird_state("Gymnorhina tibicen", s, "now").unwrap();
         assert_eq!(db.bird_state("Gymnorhina tibicen"), s);
         db.set_bird_state("Gymnorhina tibicen", BirdState::default(), "now").unwrap();

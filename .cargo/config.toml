@@ -1,0 +1,4 @@
+# `cargo test` writes the API's response types as TypeScript for the UI.
+# See src/web/screens.rs.
+[env]
+TS_RS_EXPORT_DIR = { value = "web/src/lib/api", relative = true }
