@@ -1,6 +1,10 @@
 [Unit]
 Description=shoebill bird-identification server
-After=network.target sound.target whisplay-soundcard-warmup.service
+# Not ordered after whisplay-soundcard-warmup.service: that unit sits after
+# multi-user.target, so ordering after it deletes our start job at every boot
+# (ordering cycle). The capture loop retries arecord every 3 s, so starting
+# before the sound card is woken is fine.
+After=network.target sound.target
 
 [Service]
 Type=simple

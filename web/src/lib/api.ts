@@ -38,8 +38,9 @@ export function errorText(e: unknown): string {
  *  - `settings`: settings were saved
  *  - `activity`: a line was added to the device log
  *  - `hearing`: the scores for the stretch of audio just checked
+ *  - `photo`: a bird photograph and its credit are now available locally
  */
-export type ServerEvent = 'detection' | 'rejection' | 'birds' | 'settings' | 'activity' | 'hearing';
+export type ServerEvent = 'detection' | 'rejection' | 'birds' | 'settings' | 'activity' | 'hearing' | 'photo';
 
 let source: EventSource | null = null;
 const listeners = new Map<string, Set<(data: any) => void>>();

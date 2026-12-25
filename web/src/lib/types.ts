@@ -57,3 +57,44 @@ export interface BirdMatch {
 export interface BirdSearch {
   matches: BirdMatch[];
 }
+
+export interface Settings {
+  site_name: string;
+  place: string;
+  latitude: number;
+  longitude: number;
+  threshold: number;
+  confidence: number;
+  sensitivity: number;
+  overlap: number;
+  chunk_seconds: number;
+  clip_format: string;
+  clip_seconds: number;
+  notify_enabled: boolean;
+  notify_url: string;
+  notify_favorites_only: boolean;
+  notify_gap_seconds: number;
+}
+
+export interface SettingsResponse {
+  settings: Settings;
+  info: {
+    local_species: number | null;
+    ffmpeg: boolean;
+    mode: Status['mode'];
+    https: boolean;
+    public_url: string;
+  };
+}
+
+export interface Activity {
+  items: { ts: string; kind: string; text: string; detail: string }[];
+}
+
+export interface DeviceInfo {
+  memory: { total: number | null; available: number | null; swap_total: number | null; swap_free: number | null };
+  disk: { total: number; free: number } | null;
+  temperature_c: number | null;
+  load: number | null;
+  shoebill_rss: number | null;
+}

@@ -1187,6 +1187,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn local_list_edits_do_not_change_favorites() {
+        let w = world("local-edits");
+        let edit = |body| call(&w, "POST", "/api/birds/add", Some(body));
+        let (status, added) = edit(json!({ "sci": MAGPIE, "starred": false })).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(added["after"]["added"], true);
+        assert_eq!(added["after"]["starred"], false);
+        let (_, removed) = edit(json!({ "sci": MAGPIE, "on": false })).await;
+        assert_eq!(removed["after"], added["before"]);
+        assert_eq!(removed["before"], added["after"]);
+
+        // Older clients still get a favorite. Removing and re-adding from
+        // the new Local birds screen must preserve it.
+        edit(json!({ "sci": MAGPIE })).await;
+        let (_, removed) = edit(json!({ "sci": MAGPIE, "on": false })).await;
+        assert_eq!(removed["after"]["starred"], true);
+        let (_, added) = edit(json!({ "sci": MAGPIE, "starred": false })).await;
+        assert_eq!(added["after"]["starred"], true);
+    }
+
+    #[tokio::test]
     async fn the_older_ui_cannot_wipe_seen() {
         let w = world("older-ui");
         // Version 0.2.0's Undo sends only the three choices it knows about.

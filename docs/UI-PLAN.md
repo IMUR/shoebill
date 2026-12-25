@@ -1,5 +1,9 @@
 # The new UI: decisions, API and task list
 
+**Update, 2026-12-24:** `gift-ui` implements the five sections (tasks 3–7) from the supplied phone and desktop designs on top of `github/ui-step2-foundation`. The placeholders are gone. See `HANDOFF.md` for the deployment and measurements. The numbered list below is the original plan. The gift build keeps the mockup's tinted silhouettes as the fallback and the existing notification settings; it does not add notes or a manual microphone restart. Local birds sends `starred: false` to `/api/birds/add` to preserve favorites and `on: false` to remove an addition.
+
+**Update, 2026-12-25 (task 9, photographs):** built and deployed in 0.3.1. `src/photos.rs` fetches a bird's free lead picture from Wikipedia (metadata and licence from Commons) the first time it is asked, keeps the JPEG and a plain-text credit under `paths.data_dir/photos/`, and serves them from there. `GET /api/birds/photo?sci=` is `202` when a lookup starts, `204` while there is nothing to show, `200` with the image once saved; `&credit=1` answers with the credit. The `photo` event tells open pages. The device is the only thing that talks to Wikimedia; a phone only ever loads pictures from the device. A bird with no free picture keeps its silhouette. In the UI, `lib/photos.svelte.ts` holds one `SvelteMap` of object URLs (`$state(new Map())` does not notify a reader of a key that was missing when first read), `BirdPhoto` loads in an `$effect` and reads in a `$derived`, and the bird card's hero uses the `fill` prop with the credit under it.
+
 This is the working plan for replacing shoebill's first UI (Today, Live, Settings, Activity) with the five-section design agreed on 2026-12-18. It is written so that someone with no other context can pick up the next task.
 
 - **Source of truth for code:** `github.com/IMUR/shoebill`. Work on a branch, open a pull request.

@@ -171,8 +171,12 @@ export const setSeen = (bird: Bird, on: boolean) =>
 /** "Later" in the new-birds queue. */
 export const setAside = (bird: Bird) => change(bird, () => post('/api/birds/skip', { sci: bird.sci, on: true }), { skipped: true }, (r) => `${r.com} set aside for later`);
 
-/** Add a bird that is not expected here, so it is saved from now on. The server also stars it. */
-export const addBird = (bird: Bird) => change(bird, () => post('/api/birds/add', { sci: bird.sci }), { added: true }, (r) => `${r.com} added to your birds`);
+/** Include an unexpected bird without changing whether it's a favorite. */
+export const addBird = (bird: Bird) =>
+  change(bird, () => post('/api/birds/add', { sci: bird.sci, starred: false }), { added: true, ignored: false }, (r) => `${r.com} added to your birds`);
+
+export const removeBird = (bird: Bird) =>
+  change(bird, () => post('/api/birds/add', { sci: bird.sci, on: false }), { added: false }, (r) => `Removed ${r.com} from your added birds`);
 
 /** Delete a saved detection and its recording. This cannot be undone. */
 export async function deleteDetection(det: Detection): Promise<boolean> {

@@ -1,95 +1,36 @@
-<script>
-  import { onMount } from 'svelte';
+<script lang="ts">
   import { get, on, pct } from '../../lib/api';
-  import { LiveSpectrogram } from '../../lib/spectro';
+  import ConfidenceBar from '../../lib/ConfidenceBar.svelte';
   import Icon from '../../lib/Icon.svelte';
+  import { useLoad } from '../../lib/load.svelte';
+  import { LiveSpectrogram } from '../../lib/spectro';
+  import { notify } from '../../lib/state.svelte';
+  import type { Status } from '../../lib/types';
 
-  let { status } = $props();
-
-  let canvas = $state();
-  let hearing = $state(null);
-  let connected = $state(false);
-  let listening = $state(false);
-  let now = $state(Date.now());
-  let socket;
-  let spectro;
-  let audio;
-  let rate = 24000;
-  let nextStart = 0;
-  let closed = false;
-  let retry;
-
-  let webOnly = $derived(status?.mode === 'web-only');
-
-  function connect() {
-    if (closed || !canvas) return;
-    const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
-    socket = new WebSocket(`${scheme}://${location.host}/api/live`);
-    socket.binaryType = 'arraybuffer';
-    socket.onopen = () => (connected = true);
-    socket.onclose = () => {
-      connected = false;
-      if (!closed) retry = setTimeout(connect, 3000);
-    };
-    socket.onmessage = (e) => {
-      if (typeof e.data === 'string') {
-        rate = JSON.parse(e.data).rate;
-        // one canvas pixel per CSS pixel, so the picture scrolls at the same speed on every screen
-        canvas.width = Math.max(200, Math.round(canvas.clientWidth));
-        canvas.height = Math.max(120, Math.round(canvas.clientHeight));
-        spectro = new LiveSpectrogram(canvas, rate);
-        return;
-      }
-      const pcm = new Int16Array(e.data);
-      spectro?.push(pcm);
-      if (listening) play(pcm);
-    };
+  interface Score {
+    sci: string;
+    com: string;
+    p: number;
+    verdict: 'kept' | 'below' | 'ignored' | 'not_local';
+  }
+  interface Hearing {
+    ts: string;
+    cutoff: number;
+    slices: { human: boolean; top: Score[] }[];
   }
 
-  function play(pcm) {
-    const buffer = audio.createBuffer(1, pcm.length, rate);
-    const out = buffer.getChannelData(0);
-    for (let i = 0; i < pcm.length; i++) out[i] = pcm[i] / 32768;
-    const node = audio.createBufferSource();
-    node.buffer = buffer;
-    node.connect(audio.destination);
-    const at = Math.max(audio.currentTime + 0.15, nextStart);
-    node.start(at);
-    nextStart = at + buffer.duration;
-  }
+  let { status }: { status: Status } = $props();
+  const snapshot = useLoad(() => get<Hearing | null>('/api/hearing'));
+  let latest = $state<Hearing | null>(null);
+  $effect(() => on('hearing', (data: Hearing) => (latest = data)));
+  let hearing = $derived(latest && (!snapshot.data || latest.ts >= snapshot.data.ts) ? latest : snapshot.data);
 
-  function toggleListen() {
-    if (listening) {
-      listening = false;
-      audio?.suspend();
-      return;
-    }
-    audio ??= new (window.AudioContext || window.webkitAudioContext)();
-    audio.resume();
-    nextStart = 0;
-    listening = true;
-  }
-
-  onMount(() => {
-    get('/api/hearing').then((h) => h && (hearing = h)).catch(() => {});
-    const off = on('hearing', (h) => (hearing = h));
-    const clock = setInterval(() => (now = Date.now()), 250);
-    connect();
-    return () => {
-      closed = true;
-      off();
-      clearInterval(clock);
-      clearTimeout(retry);
-      socket?.close();
-      audio?.close();
-    };
-  });
-
-  // The strongest score each bird reached anywhere in the last stretch of audio.
+  // Only the strongest match per bird in the most recent stretch of audio.
+  // Slices containing voices are never saved, regardless of the score.
   let candidates = $derived.by(() => {
-    if (!hearing) return [];
-    const best = new Map();
-    for (const slice of hearing.slices) {
+    const best = new Map<string, Score>();
+    for (const slice of hearing?.slices ?? []) {
+      if (slice.human) continue;
       for (const c of slice.top) {
         const seen = best.get(c.sci);
         if (!seen || c.p > seen.p) best.set(c.sci, c);
@@ -98,98 +39,149 @@
     return [...best.values()].sort((a, b) => b.p - a.p).slice(0, 4);
   });
 
-  let verdict = $derived.by(() => {
-    if (!hearing) return '';
-    const top = candidates[0];
-    if (hearing.slices.length && hearing.slices.every((s) => s.human)) return 'A voice was heard, so nothing was saved';
-    if (!top || top.verdict === 'below') return `Nothing above your ${pct(hearing.cutoff)} cutoff`;
-    if (top.verdict === 'kept') return `${top.com}, ${pct(top.p)} · saved`;
-    if (top.verdict === 'ignored') return `${top.com}, ${pct(top.p)} · not saved: you ignored this bird`;
-    return `${top.com}, ${pct(top.p)} · not saved: not expected here`;
-  });
+  function reason(score: Score, cutoff: number) {
+    switch (score.verdict) {
+      case 'kept': return 'Saved';
+      case 'below': return `Below your ${pct(cutoff)} cutoff`;
+      case 'ignored': return 'Ignored by you';
+      case 'not_local': return 'Not expected here';
+    }
+  }
 
-  // How far along the stretch being recorded right now is.
-  let waiting = $derived.by(() => {
-    if (!hearing) return 0;
-    const started = new Date(hearing.ts.replace(' ', 'T')).getTime() + hearing.seconds * 1000;
-    return Math.max(0, Math.min(1, (now - started) / (hearing.seconds * 1000)));
-  });
+  let audio = $state.raw<AudioContext | null>(null);
+  let nextStart = 0;
+  let hasAudio = $state(false);
+  let level = $derived(Math.round(status.capture.level_db));
+
+  function stop() {
+    audio?.close();
+    audio = null;
+    nextStart = 0;
+  }
+
+  async function toggleListen() {
+    if (audio) {
+      stop();
+      return;
+    }
+    try {
+      const Context = window.AudioContext || (window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!Context) throw new Error('Audio playback unavailable');
+      audio = new Context();
+      await audio.resume();
+    } catch {
+      stop();
+      notify('Could not play live audio.');
+    }
+  }
+
+  function play(context: AudioContext, pcm: Int16Array, rate: number) {
+    const buffer = context.createBuffer(1, pcm.length, rate);
+    const out = buffer.getChannelData(0);
+    for (let i = 0; i < pcm.length; i++) out[i] = pcm[i] / 32768;
+    const node = context.createBufferSource();
+    node.buffer = buffer;
+    node.connect(context.destination);
+    const at = Math.max(context.currentTime + 0.15, nextStart);
+    node.start(at);
+    nextStart = at + buffer.duration;
+  }
+
+  // The socket belongs to the canvas, not to each refresh of device status.
+  function stream(canvas: HTMLCanvasElement) {
+    let socket: WebSocket;
+    let retry: ReturnType<typeof setTimeout>;
+    let closed = false;
+
+    function connect() {
+      const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
+      socket = new WebSocket(`${scheme}://${location.host}/api/live`);
+      socket.binaryType = 'arraybuffer';
+      let spectro: LiveSpectrogram | undefined;
+      socket.onmessage = (e: MessageEvent<string | ArrayBuffer>) => {
+        if (closed) return;
+        if (typeof e.data === 'string') {
+          const { rate } = JSON.parse(e.data) as { rate: number };
+          // 450 columns at 30 columns per second on every screen.
+          spectro = new LiveSpectrogram(canvas, rate, 30);
+        } else if (spectro) {
+          const pcm = new Int16Array(e.data);
+          hasAudio = true;
+          spectro.push(pcm);
+          if (audio) play(audio, pcm, spectro.rate);
+        }
+      };
+      socket.onclose = () => {
+        hasAudio = false;
+        if (!closed) retry = setTimeout(connect, 3000);
+      };
+    }
+    connect();
+    return {
+      destroy() {
+        closed = true;
+        clearTimeout(retry);
+        socket.close();
+        stop();
+      },
+    };
+  }
 </script>
 
-{#if webOnly}
-  <div class="empty">
-    The live view needs shoebill to own the microphone. Right now it only shows detections saved by BirdNET-Pi.
+<section class="card pad col live">
+  <div class="row">
+    <span class="label grow">Live</span>
+    {#if status.live}<span class="mono tiny muted">last 15 seconds</span>{/if}
   </div>
-{:else}
-  <div class="live">
-    <div class="pane">
-      <canvas bind:this={canvas} width="358" height="180"></canvas>
-      <div class="axis mono" style="top: 8px">12 kHz</div>
-      <div class="axis mono" style="bottom: 8px">0</div>
-      <div class="badge"><span class="dot" style:background={connected ? 'var(--red)' : 'var(--dim)'}></span>{connected ? 'Live' : 'Connecting…'}</div>
-      <button class="listen btn" class:on={listening} aria-pressed={listening} onclick={toggleListen}>
-        <Icon name="speaker" size={16} />{listening ? 'Listening' : 'Listen'}
+  {#if status.live}
+    <div class="plot">
+      <canvas use:stream width="450" height="180" aria-label="Live spectrogram"></canvas>
+      {#if !hasAudio}<span class="waiting muted small">Nothing to show.</span>{/if}
+      <button class="listen btn" class:on={!!audio} disabled={!hasAudio && !audio} aria-pressed={!!audio} onclick={toggleListen}>
+        <Icon name="speaker" size={16} />{audio ? 'Listening' : 'Listen'}
       </button>
     </div>
-
-    <section class="card pad col" style="gap: 12px">
-      <div class="row">
-        <div class="title grow" style="white-space: nowrap">What it's hearing</div>
-        {#if hearing}<div class="tiny muted mono" style="text-align: right">{hearing.ts.slice(11)} · checked in {(hearing.ms / 1000).toFixed(1)} s</div>{/if}
-      </div>
-      {#if !hearing}
-        <div class="small muted">Waiting for the first stretch of audio to be checked{status?.pipeline ? ` (every ${status.pipeline.chunk_seconds} s)` : ''}.</div>
-      {:else}
-        <div class="tiny muted">The strongest matches in the last {hearing.seconds} seconds. Dim names aren't expected where shoebill is, so they're not saved unless you add them.</div>
-        {#each candidates as c (c.sci)}
-          <div class="cand" class:off={!c.expected}>
-            <div class="row"><span class="grow">{c.com}</span><span class="mono small">{pct(c.p)}</span></div>
-            <div class="track">
-              <span class="fill" style:width={c.p * 100 + '%'} style:background={c.verdict === 'kept' ? 'var(--amber)' : c.expected ? 'var(--teal)' : 'var(--dim)'}></span>
-              <span class="cut" style:left={hearing.cutoff * 100 + '%'}></span>
-            </div>
-          </div>
-        {/each}
-        <div class="verdict">{verdict}</div>
-        <div>
-          <div class="row tiny muted" style="margin-bottom: 4px"><span class="grow">Recording the next {hearing.seconds} seconds</span></div>
-          <div class="bar"><span style:width={waiting * 100 + '%'} style="background: var(--teal)"></span></div>
-        </div>
-        <div class="slices">
-          {#each hearing.slices as s (s.start)}
-            <div class="slice" title={s.top[0]?.com}>
-              <div class="mono tiny muted">{s.time.slice(3)}</div>
-              <div class="tiny name" class:kept={s.top[0]?.verdict === 'kept'}>{s.human ? 'voice' : (s.top[0]?.com ?? '—')}</div>
-              <div class="mono tiny muted">{s.human || !s.top[0] ? '' : pct(s.top[0].p)}</div>
-            </div>
-          {/each}
-        </div>
-      {/if}
-    </section>
+  {:else}
+    <div class="small muted">Live audio is off.</div>
+  {/if}
+  <div class="row small meter">
+    <span class="muted">Microphone</span>
+    <span class="bar grow"><span style:width={status.capture.ok ? Math.max(0, Math.min(100, (level + 60) / 60 * 100)) + '%' : '0%'}></span></span>
+    <span class="mono">{status.capture.ok ? `${level} dB` : '—'}</span>
   </div>
-{/if}
+</section>
+
+<section class="card pad col scores">
+  <div class="label">What it is hearing</div>
+  {#if hearing && candidates.length}
+    {#each candidates as c (c.sci)}
+      <div class="row score">
+        <div class="grow">
+          <div>{c.com}</div>
+          <div class="tiny muted">{reason(c, hearing.cutoff)}</div>
+        </div>
+        <div class="row bar-wrap"><ConfidenceBar value={c.p} tone={c.verdict === 'kept' ? 'amber' : 'muted'} /></div>
+      </div>
+    {/each}
+    <p class="tiny muted">Sounds below your cutoff are shown here and not saved.</p>
+  {:else if hearing?.slices.some((slice) => slice.human)}
+    <p class="small muted">A voice was heard, so nothing was saved.</p>
+  {:else}
+    <p class="small muted">{snapshot.error || 'Nothing to show.'}</p>
+  {/if}
+</section>
 
 <style>
-  .live { display: flex; flex-direction: column; gap: 16px; }
-  .pane { position: relative; background: #0d1417; border-radius: 18px; overflow: hidden; }
+  .live, .meter, .score { gap: 12px; }
+  .plot { position: relative; background: var(--deep); border-radius: 10px; overflow: hidden; }
   canvas { display: block; width: 100%; height: 180px; }
-  .axis { position: absolute; left: 10px; font-size: 11px; color: var(--soft); text-shadow: 0 0 4px #000; }
-  .badge { position: absolute; right: 10px; top: 8px; display: flex; align-items: center; gap: 6px; font-size: 12px; background: #101518cc; padding: 4px 8px; border-radius: 99px; }
-  .dot { width: 8px; height: 8px; border-radius: 4px; }
+  .waiting { position: absolute; inset: 0; display: grid; place-items: center; }
   .listen { position: absolute; right: 10px; bottom: 8px; min-height: 36px; padding: 0 12px; font-size: 13px; background: #101518cc; }
-  .cand.off { color: var(--dim); }
-  .track { position: relative; height: 10px; background: var(--line); border-radius: 5px; margin-top: 4px; }
-  .fill { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 5px; transition: width 0.4s; }
-  .cut { position: absolute; top: -3px; bottom: -3px; width: 2px; background: var(--text); }
-  .verdict { font-weight: 500; padding: 10px 12px; border-radius: 12px; background: var(--bg); }
-  .slices { display: grid; grid-template-columns: repeat(auto-fit, minmax(56px, 1fr)); gap: 6px; }
-  .slice { background: var(--bg); border-radius: 10px; padding: 6px 8px; min-width: 0; }
-  .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .name.kept { color: var(--amber); }
-  @media (min-width: 860px) {
-    .live { flex-direction: row; flex-wrap: wrap; align-items: flex-start; gap: 20px; max-width: 1240px; }
-    .pane { flex: 2 1 520px; min-width: 0; }
-    canvas { height: 340px; }
-    .live > section { flex: 1 1 300px; min-width: 0; }
-  }
+  .meter { color: var(--soft); }
+  .meter .bar span { background: var(--teal); }
+  .scores { gap: 4px; }
+  .label { padding-bottom: 6px; }
+  .score { padding: 10px 0; border-top: 1px solid var(--line); }
+  .bar-wrap { width: 120px; }
+  p { padding-top: 6px; }
 </style>

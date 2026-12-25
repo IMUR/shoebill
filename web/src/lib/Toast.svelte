@@ -11,7 +11,7 @@
 {/if}
 
 <style>
-  .toast { position: absolute; left: 50%; bottom: calc(84px + env(safe-area-inset-bottom)); transform: translateX(-50%); background: var(--teal); color: #0b1a1a; font-weight: 500; padding: 0 6px 0 16px; min-height: 44px; border-radius: 99px; font-size: 14px; display: flex; align-items: center; gap: 4px; max-width: calc(100% - 24px); z-index: 20; }
+  .toast { position: absolute; left: 50%; bottom: calc(84px + env(safe-area-inset-bottom)); transform: translateX(-50%); background: var(--teal); color: #0b1a1a; font-weight: 500; padding: 0 6px 0 16px; min-height: 44px; border-radius: 99px; font-size: 14px; display: flex; align-items: center; gap: 4px; width: max-content; max-width: calc(100% - 24px); z-index: 20; }
   span { padding: 0 10px 0 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   button { font-weight: 700; text-decoration: underline; min-height: 44px; padding: 0 12px; color: #0b1a1a; }
   @media (min-width: 860px) {

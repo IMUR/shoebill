@@ -67,6 +67,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/birds/local", get(screens::local_birds))
         .route("/api/birds/detections", get(screens::bird_detections))
         .route("/api/birds/card", get(screens::bird_card))
+        .route("/api/birds/photo", get(crate::photos::photo))
         .route("/api/species", get(screens::species))
         .route("/api/species/ignored", get(screens::ignored))
         .route("/api/timeline/day", get(screens::timeline_day))
@@ -145,7 +146,7 @@ async fn auth(State(app): S, req: Request, next: Next) -> Response {
 
 // ---- helpers ---------------------------------------------------------------
 
-fn encode_segment(s: &str) -> String {
+pub(crate) fn encode_segment(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
@@ -461,12 +462,22 @@ async fn ignore(State(app): S, Json(r): Json<BirdReq>) -> Api<Json<screens::Bird
 async fn add(State(app): S, Json(r): Json<BirdReq>) -> Api<Json<screens::BirdChange>> {
     check_bird(&app, &r.sci)?;
     let mut s = app.db.bird_state(&r.sci);
+    if r.on == Some(false) {
+        s.added = false;
+        return change_bird(&app, &r.sci, s, "You removed {} from your added birds".into());
+    }
     s.ignored = false;
-    s.starred = true;
+    // The first UI's Add also starred the bird. In Local birds, adding it
+    // changes what is saved without changing an existing favorite choice.
+    let star = r.starred.unwrap_or(true);
+    if star {
+        s.starred = true;
+    }
     if kind(&app, &r.sci, BirdState::default()) == "off" {
         s.added = true;
     }
-    change_bird(&app, &r.sci, s, "You added {} and starred it".into())
+    let text = if star { "You added {} and starred it" } else { "You added {} to your birds" };
+    change_bird(&app, &r.sci, s, text.into())
 }
 
 /// Sets a bird's choices exactly; the UI uses it for Undo. A choice that is

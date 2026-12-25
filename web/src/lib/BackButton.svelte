@@ -12,6 +12,6 @@
 <button class="back" onclick={() => back(...fallback)}><Icon name="left" />Back</button>
 
 <style>
-  .back { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; padding: 0 8px 0 0; color: var(--muted); align-self: flex-start; }
+  .back { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; padding: 0 14px 0 8px; border-radius: 12px; border: 1px solid var(--edge); align-self: flex-start; }
   .back:hover { color: var(--text); }
 </style>

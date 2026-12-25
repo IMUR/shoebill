@@ -1,147 +1,83 @@
-<script>
-  import { onMount } from 'svelte';
-  import { get, on, bytes } from '../../lib/api';
-  import Icon from '../../lib/Icon.svelte';
+<script lang="ts">
+  import { bytes, get, niceWhen } from '../../lib/api';
+  import type { Activity, DeviceInfo, Status } from '../../lib/types';
+  import { useLoad } from '../../lib/load.svelte';
+  import { app } from '../../lib/state.svelte';
+  import Field from '../../lib/Field.svelte';
 
-  let { status, offline } = $props();
-
-  let items = $state([]);
-  let error = $state('');
-  let details = $state(false);
-  let system = $state(null);
-  let timer;
-
-  async function load() {
-    try {
-      items = (await get('/api/activity')).items;
-      error = '';
-    } catch (e) {
-      error = e.message;
-    }
+  let { status, offline }: { status: Status | null; offline: string } = $props();
+  const log = useLoad(() => get<Activity>('/api/activity'), { on: ['activity', 'detection'] });
+  const info = useLoad(() => get<DeviceInfo>('/api/system'), { every: 30000 });
+  let system = $derived(info.data);
+  let level = $derived(status?.capture.ok ? Math.round(status.capture.level_db) : null);
+  function used(total: number | null, free: number | null) {
+    return total && free != null ? `${bytes(total - free)} of ${bytes(total)}` : '—';
   }
-  const soon = () => {
-    clearTimeout(timer);
-    timer = setTimeout(load, 500);
-  };
-  async function toggleDetails() {
-    details = !details;
-    if (details) {
-      try {
-        system = await get('/api/system');
-      } catch {
-        system = null;
-      }
-    }
-  }
-
-  onMount(() => {
-    load();
-    const offs = [on('activity', soon), on('detection', soon)];
-    return () => {
-      offs.forEach((f) => f());
-      clearTimeout(timer);
-    };
-  });
-
-  let headline = $derived(
-    offline
-      ? 'Cannot reach shoebill'
-      : !status
-        ? 'Connecting…'
-        : status.mode === 'web-only'
-          ? 'Showing saved detections'
-          : status.listening
-            ? 'Listening normally'
-            : status.problem || 'Starting up',
-  );
-  let sub = $derived(
-    offline
-      ? 'This page will reconnect by itself.'
-      : !status
-        ? ''
-        : status.mode === 'web-only'
-          ? 'BirdNET-Pi is doing the listening. This page reads what it saves.'
-          : status.listening
-            ? `Checks every ${status.pipeline.chunk_seconds} seconds${status.pipeline.last_chunk ? ` · last check ${status.pipeline.last_chunk.slice(11)}` : ''}`
-            : 'Nothing is being saved until this clears.',
-  );
-  let good = $derived(!offline && status && (status.listening || status.mode === 'web-only'));
-  const when = (ts) => {
-    const today = status?.today;
-    return ts.slice(0, 10) === today ? ts.slice(11, 16) : ts.slice(5, 16).replace(' ', ' · ');
-  };
-  const used = (total, free) => (total ? `${bytes(total - free)} of ${bytes(total)}` : '—');
 </script>
 
-<div class="col" style="gap: 16px; max-width: 760px">
-  <section class="card pad row" style="gap: 14px">
-    <span class="lamp" style:background={good ? 'var(--teal)' : offline ? 'var(--red)' : 'var(--amber)'}></span>
-    <div class="grow">
-      <div class="title">{headline}</div>
-      <div class="small muted">{sub}</div>
+{#if offline || app.alert}
+  <div class="dashed warn" role="alert">{offline || status?.problem || 'Not listening'}</div>
+{/if}
+{#if status?.pipeline.dropped_chunks}
+  {@const n = status.pipeline.dropped_chunks}
+  <div class="dashed warn">The device skipped {n} {n === 1 ? 'stretch' : 'stretches'} of audio since it started.</div>
+{/if}
+
+<div class="panels">
+  <section class="card pad">
+    <h2 class="label">Device details</h2>
+    <div class="row meter">
+      <span class="muted">Microphone</span>
+      <span class="bar grow"><span style:width={`${level == null ? 0 : Math.max(0, Math.min(100, (level + 60) / 60 * 100))}%`}></span></span>
+      <span class="mono">{level == null ? '—' : `${level} dB`}</span>
     </div>
+    {#if system}
+      <Field label="Memory in use" value={used(system.memory.total, system.memory.available)} />
+      {#if system.disk}<Field label="Storage in use" value={used(system.disk.total, system.disk.free)} />{/if}
+      {#if system.temperature_c != null}<Field label="Temperature" value={`${Math.round(system.temperature_c)} °C`} />{/if}
+    {:else if info.error}<p class="small muted">{info.error}</p>{/if}
+    {#if status}
+      <Field label="Birds expected here" value={status.local_species} />
+      <Field label="Detections saved" value={status.total_detections.toLocaleString()} />
+      {#if status.worker.enabled}
+        <Field label="Checking every" value={`${status.pipeline.chunk_seconds} seconds`} />
+        <Field label="Last check took" value={status.worker.last_score_ms ? `${(status.worker.last_score_ms / 1000).toFixed(1)} seconds` : '—'} />
+        {#if status.worker.peak_mb}<Field label="Bird model memory, peak" value={`${Math.round(status.worker.peak_mb)} MB`} />{/if}
+      {/if}
+      <Field label="Version" value={status.version} />
+    {/if}
+    {#if system}
+      <details>
+        <summary>More details</summary>
+        <Field label="Swap in use" value={used(system.memory.swap_total, system.memory.swap_free)} />
+        <Field label="App memory" value={bytes(system.shoebill_rss)} />
+        <Field label="Load" value={system.load?.toFixed(2) ?? '—'} />
+        {#if status?.capture.enabled}<Field label="Checks skipped" value={status.pipeline.dropped_chunks} />{/if}
+      </details>
+    {/if}
   </section>
-
-  {#if status?.pipeline?.dropped_chunks}
-    <div class="warn small">shoebill fell behind and skipped {status.pipeline.dropped_chunks} stretch{status.pipeline.dropped_chunks === 1 ? '' : 'es'} of audio since it started.</div>
-  {/if}
-
-  <section class="card" style="padding: 4px 16px">
-    {#if error}<div class="small muted" style="padding: 16px 0">{error}</div>{/if}
-    {#if !error && !items.length}<div class="small muted" style="padding: 16px 0">Nothing has happened yet.</div>{/if}
-    {#each items as it, i (i)}
-      <div class="item">
-        <span class="mono small muted when">{when(it.ts)}</span>
-        <div class="grow">
-          <div>{it.text}</div>
-          {#if it.detail}<div class="small muted">{it.detail}</div>{/if}
-        </div>
+  <section class="card pad">
+    <h2 class="label">Recent events</h2>
+    {#if log.error}<p class="small muted">{log.error}</p>{/if}
+    {#if log.data && !log.data.items.length}<p class="small muted">Nothing has happened yet.</p>{/if}
+    {#each log.data?.items ?? [] as it}
+      <div class="event">
+        <time class="mono tiny muted" datetime={it.ts.replace(' ', 'T')}>{niceWhen(it.ts.slice(0, 10), it.ts.slice(11), app.today)}</time>
+        <div>{it.text}</div>
+        {#if it.detail}<div class="small muted">{it.detail}</div>{/if}
       </div>
     {/each}
-  </section>
-
-  <section class="card">
-    <button class="row" style="width: 100%; padding: 14px 16px; min-height: 52px; text-align: left" aria-expanded={details} onclick={toggleDetails}>
-      <span class="grow title" style="font-size: 15px">Device details</span>
-      <span style:transform={details ? 'rotate(180deg)' : ''} style="display: flex"><Icon name="down" color="var(--muted)" /></span>
-    </button>
-    {#if details}
-      <div class="facts">
-        {#if system}
-          <div><span>Memory in use</span><span class="mono">{used(system.memory.total, system.memory.available)}</span></div>
-          <div><span>Swap in use</span><span class="mono">{used(system.memory.swap_total, system.memory.swap_free)}</span></div>
-          <div><span>shoebill itself</span><span class="mono">{bytes(system.shoebill_rss)}</span></div>
-          <div><span>Storage in use</span><span class="mono">{system.disk ? used(system.disk.total, system.disk.free) : '—'}</span></div>
-          <div><span>Temperature</span><span class="mono">{system.temperature_c != null ? system.temperature_c.toFixed(0) + ' °C' : '—'}</span></div>
-          <div><span>Load</span><span class="mono">{system.load ?? '—'}</span></div>
-        {/if}
-        {#if status}
-          <div><span>Microphone</span><span class="mono">{status.capture.enabled ? `${status.capture.device} · ${status.capture.ok ? Math.round(status.capture.level_db) + ' dB peak' : 'not running'}` : 'not used'}</span></div>
-          <div><span>Bird model</span><span class="mono">{status.worker.enabled ? (status.worker.ok ? status.worker.runtime : 'not running') : 'not used'}</span></div>
-          {#if status.worker.peak_mb}<div><span>Bird model memory, peak</span><span class="mono">{Math.round(status.worker.peak_mb)} MB</span></div>{/if}
-          <div><span>Last check took</span><span class="mono">{status.worker.last_score_ms ? (status.worker.last_score_ms / 1000).toFixed(1) + ' s' : '—'}</span></div>
-          <div><span>Birds expected here</span><span class="mono">{status.local_species || '—'}</span></div>
-          <div><span>Detections stored</span><span class="mono">{status.total_detections}</span></div>
-          <div><span>Version</span><span class="mono">{status.version} · {status.mode}</span></div>
-        {/if}
-        {#if system}
-          <div class="path"><span>Settings file</span><span class="mono">{system.paths.config}</span></div>
-          <div class="path"><span>Detections</span><span class="mono">{system.paths.birds_db}</span></div>
-          <div class="path"><span>Clips</span><span class="mono">{system.paths.clips}</span></div>
-        {/if}
-      </div>
-    {/if}
   </section>
 </div>
 
 <style>
-  .lamp { width: 14px; height: 14px; border-radius: 7px; flex: none; }
-  .warn { border: 1px solid var(--amber); color: var(--amber); border-radius: 14px; padding: 12px 14px; }
-  .item { display: flex; gap: 12px; padding: 12px 0; border-bottom: 1px solid var(--line); }
-  .item:last-child { border-bottom: none; }
-  .when { width: 92px; flex: none; padding-top: 2px; }
-  .facts { padding: 0 16px 12px; }
-  .facts > div { display: flex; justify-content: space-between; gap: 16px; padding: 9px 0; border-top: 1px solid var(--line); font-size: 14px; }
-  .facts > div > span:first-child { color: var(--muted); flex: none; }
-  .facts .mono { font-size: 13px; text-align: right; overflow-wrap: anywhere; }
+  .panels { display: flex; flex-wrap: wrap; gap: 12px; align-items: start; }
+  section { flex: 1 1 300px; min-width: 0; overflow-wrap: anywhere; }
+  h2 { padding-bottom: 8px; font-weight: 400; }
+  .warn { padding: 12px 16px; color: var(--amber); border-color: var(--amber); }
+  .event, .meter { padding: 10px 0; border-top: 1px solid var(--line); }
+  .meter { font-size: 14px; }
+  .bar > span { background: var(--teal); }
+  time { display: block; padding-bottom: 3px; }
+  summary { padding: 12px 0 4px; font-size: 14px; color: var(--teal); cursor: pointer; }
 </style>

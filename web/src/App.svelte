@@ -3,6 +3,7 @@
   // phone, a column on the left on a wider screen), the header, the toast,
   // and the choice of which screen to show for the current address.
   import { onMount } from 'svelte';
+  import { niceDate } from './lib/api';
   import BackButton from './lib/BackButton.svelte';
   import Badge from './lib/Badge.svelte';
   import Toast from './lib/Toast.svelte';
@@ -14,7 +15,6 @@
   import Device from './views/settings/Device.svelte';
   import LocalBirds from './views/settings/LocalBirds.svelte';
   import Settings from './views/settings/Settings.svelte';
-  import SettingsLinks from './views/settings/SettingsLinks.svelte';
   import Species from './views/species/Species.svelte';
   import Stats from './views/stats/Stats.svelte';
   import Timeline from './views/timeline/Timeline.svelte';
@@ -55,7 +55,13 @@
   );
   let place = $derived(app.status?.place ? app.status.place.split(',')[0] : '');
   let statusLine = $derived(place && !app.offline ? `${app.statusText} · ${place}` : app.statusText);
-  let today = new Date().toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
+  let today = $derived(niceDate(app.today));
+  let scroll: HTMLElement;
+  // All pages share the same scroll container. Open a new page at the top.
+  $effect(() => {
+    route.parts;
+    scroll.scrollTop = 0;
+  });
 
   onMount(() => {
     const stopRouter = startRouter();
@@ -94,7 +100,7 @@
     if (next) navigate(...next);
   }
   function beforeUnload(e: BeforeUnloadEvent) {
-    if (dirty > 0) e.preventDefault();
+    if (onSettingsForm && dirty > 0) e.preventDefault();
   }
 </script>
 
@@ -118,7 +124,7 @@
 
 {#snippet state()}
   <div class="brand">{app.status?.site ?? 'shoebill'}</div>
-  <div class="state"><span class="dot" style:background={app.statusColor}></span><span>{statusLine}</span></div>
+  <div class="state"><span class="dot" style:background={app.statusColor}></span><span class="status-text">{statusLine}</span></div>
 {/snippet}
 
 <div class="shell">
@@ -152,10 +158,11 @@
       </div>
     {/if}
 
-    <main class="scroll">
+    <main class="scroll" bind:this={scroll}>
       {#if page === 'bird' && sub}
         {#key sub}<BirdCard sci={sub} />{/key}
       {:else if page === 'detection' && sub}
+        <BackButton fallback={['species']} />
         {#key sub}<DetectionPage id={Number(sub)} />{/key}
       {:else if page === 'timeline'}
         <Timeline />
@@ -169,7 +176,6 @@
         <BackButton fallback={['settings']} />
         <Device status={app.status} offline={app.offline} />
       {:else if page === 'settings'}
-        <SettingsLinks />
         <Settings bind:this={settings} bind:dirty bind:effects {notify} />
       {:else if page === 'dev' && gallery}
         {#await gallery then { default: Gallery }}<Gallery />{/await}
@@ -199,8 +205,11 @@
 <style>
   .shell { height: 100%; display: flex; flex-direction: column; position: relative; }
   .side { display: none; }
-  .main { flex: 1; min-height: 0; display: flex; flex-direction: column; position: relative; }
-  .top { display: flex; align-items: center; gap: 12px; padding: 14px 16px 10px; }
+  .main { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; position: relative; }
+  .top { display: flex; align-items: center; gap: 12px; padding: calc(14px + env(safe-area-inset-top)) 16px 10px; }
+  .phone-brand, .side .brand { min-width: 0; overflow: hidden; }
+  .brand, .status-text { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .top > .mono, .chip { flex: none; }
   .brand { font-weight: 600; font-size: 18px; letter-spacing: -0.01em; }
   .state { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
   .dot { width: 8px; height: 8px; border-radius: 4px; flex: none; }
@@ -215,7 +224,8 @@
   .tabs a { display: flex; align-items: center; justify-content: center; font-size: 13px; color: var(--muted); text-decoration: none; box-shadow: inset 0 2px 0 transparent; }
   .tabs a.on { color: var(--amber); font-weight: 600; box-shadow: inset 0 2px 0 var(--amber); }
   .item { position: relative; display: inline-flex; align-items: center; gap: 8px; }
-  .tabs .mark { position: absolute; top: -10px; right: -16px; display: flex; }
+  .tabs .mark { position: absolute; top: -16px; right: -9px; display: flex; }
+  @media (max-width: 359px) { .tabs a { font-size: 12px; } }
   .mark { display: flex; }
 
   .veil { position: absolute; inset: 0; background: #080b0dcc; display: flex; align-items: flex-end; justify-content: center; padding: 16px; z-index: 30; }
@@ -226,6 +236,7 @@
     .side { display: flex; flex-direction: column; gap: 6px; width: 232px; flex: none; background: var(--deep); border-right: 1px solid var(--line); padding: 24px 16px; }
     .side .brand { padding: 0 10px; font-size: 20px; }
     .side .state { padding: 0 10px 18px; font-size: 13px; }
+    .side .status-text { white-space: normal; overflow-wrap: anywhere; }
     .side nav { display: flex; flex-direction: column; gap: 4px; }
     .side nav a { min-height: 44px; border-radius: 10px; display: flex; align-items: center; padding: 0 12px; color: var(--soft); text-decoration: none; }
     .side nav a.on { background: var(--amber-bg); color: var(--amber); font-weight: 600; }

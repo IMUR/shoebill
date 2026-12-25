@@ -22,6 +22,7 @@ pub struct App {
     pub cfg_path: PathBuf,
     pub db: Db,
     pub names: Names,
+    pub photos: crate::photos::Cache,
     /// (event name, JSON) for every connected browser.
     pub bus: broadcast::Sender<(String, String)>,
     /// Live audio frames: 16-bit little-endian mono at LIVE_RATE.
@@ -137,6 +138,7 @@ impl App {
         let (bus, _) = broadcast::channel(256);
         let (live, _) = broadcast::channel(64);
         App {
+            photos: crate::photos::Cache::new(cfg.paths.data_dir.join("photos")),
             cfg: RwLock::new(cfg),
             cfg_path,
             db,

@@ -10,6 +10,7 @@ mod db;
 mod import;
 mod names;
 mod notify;
+mod photos;
 mod pipeline;
 mod rules;
 mod seed;
