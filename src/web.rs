@@ -11,7 +11,7 @@ use crate::{names, pipeline};
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, Request, State};
-use axum::http::{header, HeaderValue, StatusCode, Uri};
+use axum::http::{header, StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -23,6 +23,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
+use std::net::SocketAddr;
+use crate::signin::COOKIE;
 use std::sync::Arc;
 use tokio_stream::wrappers::BroadcastStream;
 use tower_http::services::ServeDir;
@@ -53,6 +55,12 @@ type Api<T> = Result<T, ApiError>;
 
 pub fn router(app: Arc<App>) -> Router {
     let clips = app.cfg().paths.clips_dir.join("By_Date");
+    // Sign-in, sign-out and the session check stand outside the login, so a
+    // browser that is not signed in can reach them.
+    let public = Router::new()
+        .route("/api/signin", post(signin))
+        .route("/api/signout", post(signout))
+        .route("/api/session", get(session));
     Router::new()
         .route("/api/status", get(status))
         .route("/api/day", get(day))
@@ -77,6 +85,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/stats", get(screens::stats))
         .route("/api/detections/{id}", get(screens::detection).delete(delete_detection))
         .route("/api/settings", get(get_settings).put(put_settings))
+        .route("/api/credentials", put(credentials))
         .route("/api/location/preview", get(location_preview))
         .route("/api/activity", get(activity))
         .route("/api/system", get(system))
@@ -85,66 +94,198 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/live", get(live))
         .nest_service("/clips", ServeDir::new(clips))
         .fallback(static_file)
-        .layer(axum::middleware::from_fn_with_state(app.clone(), auth))
+        .route_layer(axum::middleware::from_fn_with_state(app.clone(), auth))
+        .merge(public)
         .with_state(app)
 }
 
 // ---- login -----------------------------------------------------------------
 
-fn same(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    let mut diff = a.len() ^ b.len();
-    for i in 0..a.len().max(b.len()) {
-        diff |= (*a.get(i).unwrap_or(&0) ^ *b.get(i).unwrap_or(&0)) as usize;
-    }
-    diff == 0
+/// Who is asking: a browser with a live session, or a script with the owner's
+/// name and passphrase. `None` for a request that carries neither.
+fn bearer(app: &App, req: &Request) -> Option<Bearer> {
+    bearer_from(app, req.headers())
 }
 
-/// Basic authentication, plus a session cookie so that requests which cannot
-/// carry the Authorization header (WebSockets in some browsers) still pass.
-async fn auth(State(app): S, req: Request, next: Next) -> Response {
-    let (user, password) = {
-        let c = app.cfg.read().unwrap();
-        (c.auth.user.clone(), c.auth.password.clone())
-    };
-    if password.is_empty() {
-        return next.run(req).await;
+fn bearer_from(app: &App, headers: &header::HeaderMap) -> Option<Bearer> {
+    if !app.signin.enabled() {
+        return Some(Bearer::Open);
     }
-    let cookie = format!("shoebill_session={}", app.session);
-    let has_cookie = req
-        .headers()
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(';'))
-        .any(|c| same(c.trim(), &cookie));
-    if has_cookie {
-        return next.run(req).await;
+    if let Some(token) = cookie(headers, COOKIE) {
+        return if app.signin.valid(&token) { Some(Bearer::Session(token)) } else { None };
     }
-    let basic_ok = req
-        .headers()
+    let creds = headers
+
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Basic "))
         .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b.trim()).ok())
-        .and_then(|b| String::from_utf8(b).ok())
-        .map(|creds| match creds.split_once(':') {
-            Some((u, p)) => same(u, &user) & same(p, &password),
-            None => false,
-        })
-        .unwrap_or(false);
-    if basic_ok {
-        let secure = if req.extensions().get::<crate::tls::OverTls>().is_some() { "; Secure" } else { "" };
-        let mut resp = next.run(req).await;
-        if let Ok(v) = HeaderValue::from_str(&format!("{cookie}; Path=/; HttpOnly; SameSite=Lax{secure}")) {
-            resp.headers_mut().append(header::SET_COOKIE, v);
+        .and_then(|b| String::from_utf8(b).ok())?;
+    let (user, password) = creds.split_once(':')?;
+    app.signin.check(user, password).then_some(Bearer::Basic)
+}
+
+enum Bearer {
+    /// The device has no passphrase: anyone may use it.
+    Open,
+    Session(String),
+    /// A script that presented the owner's name and passphrase.
+    Basic,
+}
+
+fn cookie(headers: &header::HeaderMap, name: &str) -> Option<String> {
+    let prefix = format!("{name}=");
+    headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';')).find_map(|c| {
+        let c = c.trim();
+        c.starts_with(&prefix).then(|| c[prefix.len()..].to_string())
+    })
+}
+
+#[derive(Deserialize)]
+pub struct SigninRequest {
+    #[serde(default)]
+    user: String,
+    #[serde(default)]
+    password: String,
+}
+
+#[derive(Serialize)]
+struct SigninAnswer {
+    ok: bool,
+    /// Seconds to wait before trying again; 0 when the answer is not "wait".
+    wait: u64,
+}
+
+/// The address a request came from, for the sign-in rate limit. Behind Caddy
+/// every request shares one address, so its forwarded header is trusted only
+/// when `server.trusted_proxy` says so.
+/// Every failed attempt from "unknown" counts together, which errs on the
+/// side of slowing guesses down when the address cannot be learned.
+fn peer(app: &App, headers: &header::HeaderMap, addr: Option<SocketAddr>) -> String {
+    if app.cfg().server.trusted_proxy {
+        if let Some(first) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()).and_then(|v| v.split(',').next()) {
+            return first.trim().to_string();
         }
-        return resp;
+    }
+    addr.map(|a| a.ip().to_string()).unwrap_or_else(|| "unknown".to_string())
+}
+
+/// The caller's address, copied out of the request without touching its body,
+/// so it can sit before `Json` in a handler. Absent in tests: then "unknown".
+#[derive(Clone, Copy)]
+struct Peer(Option<SocketAddr>);
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for Peer {
+    type Rejection = Infallible;
+    async fn from_request_parts(parts: &mut axum::http::request::Parts, _: &S) -> Result<Self, Self::Rejection> {
+        Ok(Self(parts.extensions.get::<SocketAddr>().copied()))
+    }
+}
+
+/// True when the browser reached us over HTTPS, directly or through the
+/// trusted proxy, so the session cookie may be marked Secure.
+fn is_secure(app: &App, req: &Request) -> bool {
+    req.extensions().get::<crate::tls::OverTls>().is_some() || app.cfg().server.trusted_proxy
+}
+
+fn cookie_value(value: &str, secure: bool, days: Option<u64>) -> String {
+    let age = days.map(|d| format!("; Max-Age={}", d * 86_400)).unwrap_or_default();
+    // A cleared cookie is expired at once, so the browser drops it.
+    let age = if value.is_empty() { "; Max-Age=0".to_string() } else { age };
+    format!("{COOKIE}={value}; Path=/; HttpOnly; SameSite=Lax{}{}", if secure { "; Secure" } else { "" }, age)
+}
+
+/// Every request passes through here. A browser without a session, and a
+/// script without the passphrase, gets 401; the UI then shows the sign-in page.
+async fn auth(State(app): S, req: Request, next: Next) -> Response {
+    if bearer(&app, &req).is_some() {
+        return next.run(req).await;
     }
     (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Basic realm=\"shoebill\"")], "Login required").into_response()
 }
 
-// ---- helpers ---------------------------------------------------------------
+/// `POST /api/signin`: exchange the name and passphrase for a session cookie.
+/// A wrong answer is free the first few times, then costs a growing wait, so a
+/// passphrase cannot be guessed quickly.
+async fn signin(State(app): S, Peer(addr): Peer, req: Request) -> Response {
+    if !app.signin.enabled() {
+        return Json(SigninAnswer { ok: true, wait: 0 }).into_response();
+    }
+    // Read what the answer needs from the request before its body is consumed.
+    let from = peer(&app, req.headers(), addr);
+    let secure = is_secure(&app, &req);
+    let r: SigninRequest = match axum::body::to_bytes(req.into_body(), 4096).await.ok().and_then(|b| serde_json::from_slice(&b).ok()) {
+        Some(r) => r,
+        None => return bad("Could not read the request").into_response(),
+    };
+    if app.signin.check(&r.user, &r.password) {
+        app.signin.clear_failures(&from);
+        let token = app.signin.issue();
+        app.log("info", "Signed in", &from);
+        return ([(header::SET_COOKIE, cookie_value(&token, secure, Some(30)))], Json(SigninAnswer { ok: true, wait: 0 })).into_response();
+    }
+    let wait = app.signin.failed(&from);
+    app.log("warn", "Sign-in refused", &format!("from {from}{}", if wait.is_zero() { String::new() } else { format!(", wait {} s", wait.as_secs()) }));
+    let status = if wait.is_zero() { StatusCode::UNAUTHORIZED } else { StatusCode::TOO_MANY_REQUESTS };
+    (status, [(header::RETRY_AFTER, wait.as_secs().max(1).to_string())], Json(SigninAnswer { ok: false, wait: wait.as_secs() })).into_response()
+}
+
+/// `GET /api/session`: whether this browser is signed in, and as whom.
+async fn session(State(app): S, req: Request) -> Response {
+    match bearer(&app, &req) {
+        Some(Bearer::Open) => Json(json!({ "open": true, "user": null })).into_response(),
+        Some(_) => Json(json!({ "open": false, "user": app.signin.user() })).into_response(),
+        None => StatusCode::UNAUTHORIZED.into_response(),
+    }
+}
+
+/// `POST /api/signout`: end this browser's session.
+async fn signout(State(app): S, req: Request) -> Response {
+    if let Some(token) = cookie(req.headers(), COOKIE) {
+        app.signin.revoke(&token);
+    }
+    ([(header::SET_COOKIE, cookie_value("", is_secure(&app, &req), None))], "").into_response()
+}
+
+#[derive(Deserialize)]
+pub struct CredentialsRequest {
+    #[serde(default)]
+    user: String,
+    /// The current passphrase, which any change must be confirmed with.
+    #[serde(default)]
+    current: String,
+    /// A new passphrase; empty keeps the present one.
+    #[serde(default)]
+    password: String,
+}
+
+/// `PUT /api/credentials`: change the name and, if given, the passphrase.
+/// A browser session is required (not Basic auth): this is an owner action.
+async fn credentials(State(app): S, Peer(addr): Peer, headers: header::HeaderMap, Json(r): Json<CredentialsRequest>) -> Response {
+    let Some(Bearer::Session(token)) = bearer_from(&app, &headers) else { return StatusCode::UNAUTHORIZED.into_response() };
+    if !r.password.is_empty() && r.password.len() < 8 {
+        return bad("A new passphrase needs at least 8 letters").into_response();
+    }
+    let from = peer(&app, &headers, addr);
+    if !app.signin.check_password(&r.current) {
+        let wait = app.signin.failed(&from);
+        let status = if wait.is_zero() { StatusCode::UNAUTHORIZED } else { StatusCode::TOO_MANY_REQUESTS };
+        return (status, [(header::RETRY_AFTER, wait.as_secs().max(1).to_string())], "Current passphrase is wrong").into_response();
+    }
+    app.signin.clear_failures(&from);
+    let passphrase_changed = match app.signin.change(&app.db, &r.user, &r.password, Some(&token)) {
+        Ok(c) => c,
+        Err(e) => return bad(e).into_response(),
+    };
+    if passphrase_changed {
+        app.log("info", "Passphrase changed", "other browsers signed out");
+    } else {
+        app.log("info", "Name changed", r.user.trim());
+    }
+    Json(json!({ "ok": true, "user": r.user.trim(), "passphrase_changed": passphrase_changed })).into_response()
+}
+
+// ---- helpers ---------------------------------------------------------------// ---- helpers ---------------------------------------------------------------// ---- helpers ---------------------------------------------------------------// ---- helpers ---------------------------------------------------------------
 
 pub(crate) fn encode_segment(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -812,10 +953,16 @@ async fn live_socket(app: Arc<App>, mut socket: WebSocket) {
 
 // ---- the UI ----------------------------------------------------------------
 
-async fn static_file(uri: Uri) -> Response {
+async fn static_file(State(app): S, headers: header::HeaderMap, uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
+    // The shell is public so the sign-in page can load; an API path is never
+    // answered without a session, so which endpoints exist is not revealed.
     if path.starts_with("api/") {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "no such endpoint" }))).into_response();
+        return if bearer_from(&app, &headers).is_none() {
+            StatusCode::UNAUTHORIZED.into_response()
+        } else {
+            (StatusCode::NOT_FOUND, Json(json!({ "error": "no such endpoint" }))).into_response()
+        };
     }
     let (name, file) = match Assets::get(path) {
         Some(f) if !path.is_empty() => (path, Some(f)),
@@ -838,6 +985,7 @@ async fn static_file(uri: Uri) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tower::util::ServiceExt;
 
     #[test]
     fn segments_are_encoded() {
@@ -845,11 +993,192 @@ mod tests {
         assert_eq!(encode_segment("a b/c"), "a%20b%2Fc");
     }
 
-    #[test]
-    fn constant_time_compare() {
-        assert!(same("abc", "abc"));
-        assert!(!same("abc", "abd"));
-        assert!(!same("abc", "abcd"));
-        assert!(!same("", "a"));
+
+    // ---- sign-in ---------------------------------------------------------
+
+    /// A world whose device has an owner: name "fella", passphrase "pancakes".
+    /// The credentials are seeded before the server is built, as on a device.
+    fn owned(tag: &str) -> crate::testkit::World {
+        crate::testkit::world_with(tag, "fella", "pancakes")
+    }
+
+    /// Send a request as from one address, keeping the status, headers and body.
+    async fn send(w: &crate::testkit::World, method: &str, path: &str, body: Option<Value>, headers: &[(&str, String)]) -> (StatusCode, header::HeaderMap, Value) {
+        let mut req = Request::builder().method(method).uri(path);
+        if body.is_some() {
+            req = req.header(header::CONTENT_TYPE, "application/json");
+        }
+        for (k, v) in headers {
+            req = req.header(*k, v);
+        }
+        let req = req.body(body.map(|b| Body::from(b.to_string())).unwrap_or_else(Body::empty)).unwrap();
+        let resp = router(w.app.clone()).oneshot(req).await.unwrap();
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        (status, headers, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    fn cookie_of(headers: &header::HeaderMap) -> String {
+        headers.get(header::SET_COOKIE).unwrap().to_str().unwrap().split(';').next().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn without_a_session_nothing_is_read_but_the_signin_is_reachable() {
+        let w = owned("signin-closed");
+        assert_eq!(send(&w, "GET", "/api/status", None, &[]).await.0, StatusCode::UNAUTHORIZED);
+        // The app shell is public: the sign-in page lives inside it, and it holds no
+        // data. Everything that is data answers 401 until signed in.
+        let (root, _, body) = send(&w, "GET", "/", None, &[]).await;
+        assert_eq!(root, StatusCode::OK);
+        assert!(body.is_null() || format!("{body}").is_empty(), "the shell is HTML, not JSON data");
+        for path in ["/api/settings", "/api/species", "/api/collection", "/api/activity", "/api/system", "/api/events", "/api/live", "/clips/nothing.mp3"] {
+            assert_eq!(send(&w, "GET", path, None, &[]).await.0, StatusCode::UNAUTHORIZED, "{path}");
+        }
+        // An unknown API path is not silently answered with the shell.
+        let (status, _, _) = send(&w, "GET", "/api/does-not-exist", None, &[]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        // The session check answers 401 too, so the UI knows to show the sign-in page.
+        assert_eq!(send(&w, "GET", "/api/session", None, &[]).await.0, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn signing_in_grants_a_session_cookie_that_opens_the_device() {
+        let w = owned("signin-ok");
+        let (status, headers, body) = send(&w, "POST", "/api/signin", Some(json!({"user":"fella","password":"pancakes"})), &[]).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["ok"], true);
+        let cookie = cookie_of(&headers);
+        assert!(cookie.starts_with("shoebill_session="));
+        let set = headers.get(header::SET_COOKIE).unwrap().to_str().unwrap();
+        assert!(set.contains("HttpOnly") && set.contains("SameSite=Lax") && set.contains("Max-Age=2592000"), "{set}");
+        // Not Secure here: this listener is plain HTTP and no proxy is trusted.
+        assert!(!set.contains("Secure"), "{set}");
+        // The same password is never stored: the token is not derived from it.
+        assert!(!cookie.contains("pancakes"));
+
+        let (status, _, _) = send(&w, "GET", "/api/status", None, &[("cookie", cookie.clone())]).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, _, who) = send(&w, "GET", "/api/session", None, &[("cookie", cookie.clone())]).await;
+        assert_eq!(who["user"], "fella");
+    }
+
+    #[tokio::test]
+    async fn a_wrong_passphrase_is_refused_and_does_not_yield_a_cookie() {
+        let w = owned("signin-wrong");
+        let (status, headers, body) = send(&w, "POST", "/api/signin", Some(json!({"user":"fella","password":"waffles"})), &[]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body["ok"], false);
+        assert!(headers.get(header::SET_COOKIE).is_none());
+        // A wrong name with the right passphrase is refused too.
+        let (status, _, _) = send(&w, "POST", "/api/signin", Some(json!({"user":"nope","password":"pancakes"})), &[]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn guessing_fast_is_slowed_down() {
+        let w = owned("signin-rate");
+        for _ in 0..5 {
+            let (status, _, body) = send(&w, "POST", "/api/signin", Some(json!({"user":"fella","password":"x"})), &[]).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+            assert_eq!(body["wait"], 0);
+        }
+        let (status, headers, body) = send(&w, "POST", "/api/signin", Some(json!({"user":"fella","password":"x"})), &[]).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+        assert!(body["wait"].as_u64().unwrap() >= 1);
+        assert!(headers.get(header::RETRY_AFTER).is_some());
+    }
+
+    #[tokio::test]
+    async fn signing_out_ends_the_session() {
+        let w = owned("signin-out");
+        let (_, headers, _) = send(&w, "POST", "/api/signin", Some(json!({"user":"fella","password":"pancakes"})), &[]).await;
+        let cookie = cookie_of(&headers);
+        assert_eq!(send(&w, "GET", "/api/status", None, &[("cookie", cookie.clone())]).await.0, StatusCode::OK);
+        let (status, cleared, _) = send(&w, "POST", "/api/signout", None, &[("cookie", cookie.clone())]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(cleared.get(header::SET_COOKIE).unwrap().to_str().unwrap().contains("Max-Age=0"));
+        // The old cookie is now worthless.
+        assert_eq!(send(&w, "GET", "/api/status", None, &[("cookie", cookie)]).await.0, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_made_up_cookie_is_refused() {
+        let w = owned("signin-forged");
+        let forged = format!("shoebill_session={}", "a".repeat(64));
+        assert_eq!(send(&w, "GET", "/api/status", None, &[("cookie", forged)]).await.0, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn scripts_may_still_use_basic_auth_and_get_no_cookie() {
+        let w = owned("signin-basic");
+        let basic = base64::engine::general_purpose::STANDARD.encode("fella:pancakes");
+        let (status, headers, _) = send(&w, "GET", "/api/status", None, &[("authorization", format!("Basic {basic}"))]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(headers.get(header::SET_COOKIE).is_none(), "Basic auth must not mint a session");
+        let wrong = base64::engine::general_purpose::STANDARD.encode("fella:waffles");
+        assert_eq!(send(&w, "GET", "/api/status", None, &[("authorization", format!("Basic {wrong}"))]).await.0, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn changing_the_passphrase_needs_the_current_one_and_locks_out_other_browsers() {
+        let w = owned("signin-change");
+        let sign = || send(&w, "POST", "/api/signin", Some(json!({"user":"fella","password":"pancakes"})), &[]);
+        let phone = cookie_of(&sign().await.1);
+        let other_phone = cookie_of(&sign().await.1);
+
+        // Not with Basic auth: this is an owner action from a browser.
+        let basic = base64::engine::general_purpose::STANDARD.encode("fella:pancakes");
+        let (status, _, _) = send(&w, "PUT", "/api/credentials", Some(json!({"user":"fella","current":"pancakes","password":"stack-of-pancakes"})), &[("authorization", format!("Basic {basic}"))]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // Not with the wrong current passphrase.
+        let (status, _, _) = send(&w, "PUT", "/api/credentials", Some(json!({"user":"fella","current":"waffles","password":"stack-of-pancakes"})), &[("cookie", phone.clone())]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // Not with a too-short new one.
+        let (status, _, _) = send(&w, "PUT", "/api/credentials", Some(json!({"user":"fella","current":"pancakes","password":"short"})), &[("cookie", phone.clone())]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Right: this browser stays signed in, the other is locked out, the old passphrase is dead.
+        let (status, _, body) = send(&w, "PUT", "/api/credentials", Some(json!({"user":"fella","current":"pancakes","password":"stack-of-pancakes"})), &[("cookie", phone.clone())]).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["passphrase_changed"], true);
+        assert_eq!(send(&w, "GET", "/api/status", None, &[("cookie", phone.clone())]).await.0, StatusCode::OK);
+        assert_eq!(send(&w, "GET", "/api/status", None, &[("cookie", other_phone)]).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(send(&w, "POST", "/api/signin", Some(json!({"user":"fella","password":"pancakes"})), &[]).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(send(&w, "POST", "/api/signin", Some(json!({"user":"fella","password":"stack-of-pancakes"})), &[]).await.0, StatusCode::OK);
+        // Only a hash is stored.
+        let stored = w.app.db.meta("signin").unwrap();
+        assert!(stored.contains("pbkdf2$") && !stored.contains("stack-of-pancakes"), "{stored}");
+    }
+
+    #[tokio::test]
+    async fn changing_only_the_name_keeps_every_session() {
+        let w = owned("signin-rename");
+        let phone = cookie_of(&send(&w, "POST", "/api/signin", Some(json!({"user":"fella","password":"pancakes"})), &[]).await.1);
+        let other = cookie_of(&send(&w, "POST", "/api/signin", Some(json!({"user":"fella","password":"pancakes"})), &[]).await.1);
+        let (status, _, body) = send(&w, "PUT", "/api/credentials", Some(json!({"user":"fella-the-younger","current":"pancakes","password":""}), ), &[("cookie", phone.clone())]).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["passphrase_changed"], false);
+        assert_eq!(send(&w, "GET", "/api/session", None, &[("cookie", other.clone())]).await.2["user"], "fella-the-younger");
+        assert_eq!(send(&w, "POST", "/api/signin", Some(json!({"user":"fella","password":"pancakes"})), &[]).await.0, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_trusted_proxy_makes_the_cookie_secure_and_names_the_caller() {
+        let w = owned("signin-proxy");
+        w.app.cfg.write().unwrap().server.trusted_proxy = true;
+        let (_, headers, _) = send(&w, "POST", "/api/signin", Some(json!({"user":"fella","password":"pancakes"})), &[("x-forwarded-for", "203.0.113.9, 127.0.0.1".into())]).await;
+        assert!(headers.get(header::SET_COOKIE).unwrap().to_str().unwrap().contains("Secure"));
+        // The log names the phone, not the proxy.
+        let last = w.app.db.recent_events(1).pop().unwrap();
+        assert_eq!(last.detail, "203.0.113.9");
+    }
+
+    #[tokio::test]
+    async fn without_a_passphrase_anyone_may_use_the_device() {
+        let w = crate::testkit::world_with("signin-open", "", "");
+        assert_eq!(send(&w, "GET", "/api/status", None, &[]).await.0, StatusCode::OK);
     }
 }

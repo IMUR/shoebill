@@ -1034,6 +1034,7 @@ dependencies = [
  "futures-util",
  "libc",
  "mime_guess",
+ "ring",
  "rusqlite",
  "rust-embed",
  "rustls",

@@ -34,7 +34,8 @@ pub struct App {
     pub restart_capture: Notify,
     pub refresh_species: Notify,
     pub last_hearing: Mutex<Option<String>>,
-    pub session: String,
+    /// Who may use this device, and the live sessions (see `signin.rs`).
+    pub signin: crate::signin::Signin,
     /// True once the HTTPS listener is up.
     pub https: std::sync::atomic::AtomicBool,
     pub started: Instant,
@@ -137,6 +138,9 @@ impl App {
     pub fn new(cfg: Config, cfg_path: PathBuf, db: Db, names: Names, ffmpeg: bool) -> App {
         let (bus, _) = broadcast::channel(256);
         let (live, _) = broadcast::channel(64);
+        // Before the config and database move into the struct: the first start
+        // copies the file's credentials into the database.
+        let signin = crate::signin::Signin::load(&db, &cfg.auth.user, &cfg.auth.password);
         App {
             photos: crate::photos::Cache::new(cfg.paths.data_dir.join("photos")),
             cfg: RwLock::new(cfg),
@@ -152,7 +156,7 @@ impl App {
             restart_capture: Notify::new(),
             refresh_species: Notify::new(),
             last_hearing: Mutex::new(None),
-            session: random_token(),
+            signin,
             https: std::sync::atomic::AtomicBool::new(false),
             started: Instant::now(),
             ffmpeg,
@@ -182,18 +186,6 @@ pub fn now_ts() -> String {
 
 pub fn today() -> String {
     Local::now().format("%Y-%m-%d").to_string()
-}
-
-pub fn random_token() -> String {
-    use std::io::Read;
-    let mut bytes = [0u8; 24];
-    let ok = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)).is_ok();
-    if !ok {
-        let n = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        bytes[..16].copy_from_slice(&n.to_le_bytes());
-        bytes[16..20].copy_from_slice(&std::process::id().to_le_bytes());
-    }
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[cfg(test)]

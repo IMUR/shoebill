@@ -41,7 +41,7 @@ pub async fn start(server: &Server, app: Router) -> Result<()> {
     listener.set_nonblocking(true)?;
     let serving = axum_server::from_tcp_rustls(listener, config.clone())?;
     tokio::spawn(async move {
-        if let Err(e) = serving.serve(app.into_make_service()).await {
+        if let Err(e) = serving.serve(app.into_make_service_with_connect_info::<SocketAddr>()).await {
             tracing::error!("the HTTPS listener stopped: {e}");
         }
     });

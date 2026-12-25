@@ -11,6 +11,7 @@ mod import;
 mod names;
 mod notify;
 mod photos;
+mod signin;
 mod pipeline;
 mod rules;
 mod seed;
@@ -330,7 +331,9 @@ async fn run(args: &Args) -> Result<()> {
     } else {
         web::router(app.clone())
     };
-    axum::serve(listener, plain).with_graceful_shutdown(shutdown()).await?;
+    // `with_connect_info` hands each request its peer address, which the
+    // sign-in rate limit keys on.
+    axum::serve(listener, plain.into_make_service_with_connect_info::<std::net::SocketAddr>()).with_graceful_shutdown(shutdown()).await?;
     Ok(())
 }
 

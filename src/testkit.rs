@@ -57,10 +57,18 @@ pub fn det(date: &str, time: &str, sci: &str, com: &str, confidence: f64) -> New
 /// An `App` with names and a local list but no detections. `tag` must be
 /// different in every test, because tests run side by side.
 pub fn empty(tag: &str) -> World {
+    empty_as(tag, "", "")
+}
+
+/// `empty`, with a device owner: the first start copies these into the
+/// database, exactly as on a device with a passphrase in its config.
+pub fn empty_as(tag: &str, user: &str, password: &str) -> World {
     let dir = std::env::temp_dir().join(format!("shoebill-world-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let mut cfg = Config::default();
+    cfg.auth.user = user.to_string();
+    cfg.auth.password = password.to_string();
     cfg.paths.data_dir = dir.clone();
     cfg.paths.birds_db = dir.join("birds.db");
     cfg.paths.clips_dir = dir.join("clips");
@@ -80,6 +88,19 @@ pub fn empty(tag: &str) -> World {
         sp.week = 48;
     }
     World { dir, app }
+}
+
+/// `world`, with a device owner (see `empty_as`).
+pub fn world_with(tag: &str, user: &str, password: &str) -> World {
+    let w = empty_as(tag, user, password);
+    let db = &w.app.db;
+    for d in [
+        det("2026-12-10", "07:15:00", FINCH, "House Finch", 0.85),
+        det("2026-12-17", "08:10:00", ANNA, "Anna's Hummingbird", 0.91),
+    ] {
+        db.insert_detection(&d).unwrap();
+    }
+    w
 }
 
 /// The world most tests use.

@@ -53,6 +53,10 @@ pub struct Server {
     pub public_url: String,
     /// With HTTPS on, answer plain HTTP with a redirect instead of the UI.
     pub redirect_http: bool,
+    /// True when another program (Caddy) terminates HTTPS in front of shoebill
+    /// and forwards plain HTTP. Then the session cookie is marked Secure even
+    /// though this listener is plain, and it must be the only way in.
+    pub trusted_proxy: bool,
 }
 impl Default for Server {
     fn default() -> Self {
@@ -63,6 +67,7 @@ impl Default for Server {
             tls_key: String::new(),
             public_url: String::new(),
             redirect_http: true,
+            trusted_proxy: false,
         }
     }
 }
