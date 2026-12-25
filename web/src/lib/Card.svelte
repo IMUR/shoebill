@@ -1,11 +1,14 @@
-<!-- A rounded panel, with an optional small heading. -->
+<!--
+  A rounded panel, with an optional small heading. `class` goes on the panel
+  itself, so a page can place it in its own layout.
+-->
 <script lang="ts">
   import type { Snippet } from 'svelte';
 
-  let { label = '', pad = true, children }: { label?: string; pad?: boolean; children: Snippet } = $props();
+  let { label = '', pad = true, class: className = '', children }: { label?: string; pad?: boolean; class?: string; children: Snippet } = $props();
 </script>
 
-<section class="card" class:pad>
+<section class="card {className}" class:pad>
   {#if label}<div class="label">{label}</div>{/if}
   {@render children()}
 </section>
