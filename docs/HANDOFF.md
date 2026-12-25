@@ -2,7 +2,7 @@
 
 ## Live device — 2026-12-25, 03:40 PST
 
-**Already deployed: 0.3.2, full mode.** GitHub `IMUR/shoebill` is the source of truth. The deployed code is on `github/bird-card-layout` (`aa2fedc`), which sits on `github/deployed-0.3.1` (`ed6c443`, the five-section UI and photographs). The original migration plan below describes the Dec 17 starting point, **not** the current installation. Do not rerun stages 1–3 on this device.
+**Already deployed: 0.3.2, full mode. This is the production system.** GitHub `IMUR/shoebill` `main` is the source of truth and holds exactly the deployed code; the staging branches were merged into it by fast-forward and deleted. **Live test, 2026-12-25 05:15:** four minutes of test audio produced 22 saved detections of 16 species, every one with its recording; 15 of the 16 photographs were fetched by the device on first sight of the bird; two non-local species (Swinhoe's White-eye at 0.978, Tropical Mockingbird) were heard and correctly not saved; zero dropped chunks, zero restarts, 1 h 47 m uptime. The original migration plan below describes the Dec 17 starting point, **not** the current installation. Do not rerun stages 1–3 on this device.
 
 - `https://birds.shoes` → Caddy → Shoebill on `127.0.0.1:8090`. HTTP for that hostname redirects to HTTPS. Caddy sets `Secure` on the session cookie. Keep Caddy running: native TLS is off. The old generic HTTP site remains as a fallback. Do not use the original stage 3 script: it would stop HTTPS.
 - Shoebill owns capture and scoring; XNNPACK is off. Keep the revised `deploy/shoebill.service`: ordering it after Whisplay warmup caused systemd to drop the start job at boot. The corrected unit passed a reboot with 0.2.0 and was left unchanged since. Before the 0.3.2 upgrade: 374 chunks, zero drops, no service restarts.
@@ -14,6 +14,8 @@
 - **Upgrade scripts:** restart the service immediately after replacing the binary. The 0.3.1 attempt rolled back on its own because the script did not, and the readiness wait timed out against the still-running old version.
 
 ## 1. Summary
+
+**Status (2026-12-25): done, and this is the production system.** All three stages below were carried out on the device, in order, and verified. Shoebill owns capture, scoring, storage, the API, the UI and HTTPS; BirdNET-Pi's recording, analysis, livestream, Icecast, PHP and sox are stopped. Sections 5 to 8 are kept as the record of how each step was done and what it measured: **they are not a to-do list, and must not be rerun on this device.** Section 2 says what is verified where. What remains is in "Decisions waiting for Fella".
 
 **Goal.** Replace the BirdNET-Pi installation on shoebill (Raspberry Pi Zero 2 W, PiSugar Whisplay, Raspberry Pi OS Trixie arm64) with this build: one Rust server that owns capture, decisions, storage, the API and the new UI, plus a small Python worker that only scores audio.
 
@@ -106,7 +108,7 @@ scp target/aarch64-unknown-linux-musl/release/shoebill deploy/* birdnet@shoebill
 
 None has been run in full mode on aarch64. `measure-worker.sh` and stage 2's parity gate need 0.1.1 or later; HTTPS needs 0.2.0. To move an installed device to a newer binary: `sudo install -m 0755 shoebill-aarch64-0.2.0 /usr/local/bin/shoebill && sudo systemctl restart shoebill`; the config file carries over.
 
-## 5. Stage 1: frontend only (can be done now)
+## 5. Stage 1: frontend only (done 2026-12-17)
 
 **What it does.** Installs the binary, builds `/etc/shoebill/shoebill.toml` from `birdnet.conf` in web-only mode, and starts `shoebill.service` on port 8090. shoebill opens BirdNET-Pi's `birds.db` and clip folder for reading. It does not start Python, does not open the microphone, and does not change the database's journal mode. The web login is copied from `CADDY_PWD`.
 
@@ -146,7 +148,7 @@ SHOEBILL=http://shoebill.local:8090 npm run dev    # hot reload, API calls go to
 
 or with no Pi at all, `dev/demo.sh web /path/to/snapshot` and `SHOEBILL=http://127.0.0.1:8090 npm run dev`. To ship a UI change: `make pi`, copy the binary, `sudo systemctl restart shoebill`.
 
-## 6. Stage 2: shoebill takes over capture and scoring
+## 6. Stage 2: shoebill takes over capture and scoring (done 2026-12-17)
 
 Do this when someone can watch it for an hour.
 
@@ -200,7 +202,7 @@ It records which old services were running and enabled, stops and disables `bird
 
 **Undo:** `sudo ./rollback.sh`.
 
-## 7. Stage 3: retire the old web server
+## 7. Stage 3: retire the old web server (done 2026-12-17; superseded by Caddy, see the live section)
 
 ```sh
 sudo ./stage3-port80.sh
@@ -210,7 +212,7 @@ Stops and disables Caddy and PHP-FPM and moves shoebill to port 80. Check `http:
 
 After that, at leisure: enable-at-boot is already set for shoebill by stage 1; reboot once and confirm it comes back listening (BirdNET-Pi's recording and analysis were never enabled at boot on this device, so this is the first time listening survives a reboot). Uninstalling Caddy, PHP, Icecast and the BirdNET-Pi services is optional and not scripted. **Do not delete `~/BirdNET-Pi/birdnet` or `~/BirdNET-Pi/model`**: the worker runs from them.
 
-## 8. HTTPS on `birds.shoes` (needs 0.2.0; independent of stages 2 and 3)
+## 8. HTTPS on `birds.shoes` (done 2026-12-24; superseded by Caddy, see the live section)
 
 **Why.** Browsers only offer "Use current location" to HTTPS pages, and HTTPS keeps the login off the network in clear text. The domain `birds.shoes` is dedicated to this device and is used bare, with no prefix.
 
@@ -262,7 +264,7 @@ After that, at leisure: enable-at-boot is already set for shoebill by stage 1; r
 - **Settings apply without restarts**, including chunk length.
 - **Week number:** unchanged by default. See "Week numbers" in ARCHITECTURE.md for the `birdnet48` option and why it exists.
 
-## 10. Decisions waiting for Fella
+## 10. Decisions waiting for the owner
 
 1. Whether favorites should be the only notification trigger (it is the default: notifications off, "only for my favorites" on).
 2. `location.week_scale`: stay with BirdNET-Pi's behaviour, or switch to the 48-week mapping (fewer birds expected in December: roughly 150 instead of 246 at this location).
