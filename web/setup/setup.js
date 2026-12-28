@@ -2,14 +2,14 @@
 // hotspot, and must survive the device leaving that hotspot to join the
 // admin's network: the radio is shared, so the link goes away for a moment.
 //
-// Flow: code -> pick network -> password -> (device leaves to try it) ->
+// Flow: pick network -> password -> (device leaves to try it) ->
 // either the device is on the new network and this page says so, or the
-// hotspot came back with a new code and the page starts over.
+// hotspot came back with a NEW password on the device's screen, and the admin
+// must rejoin before the page will load again.
 
 const $ = (id) => document.getElementById(id);
 const show = (id) => document.querySelectorAll('.step').forEach((s) => s.classList.toggle('on', s.id === id));
 const fail = (id, msg) => { const e = $(id); e.textContent = msg; e.hidden = !msg; if (msg) e.scrollIntoView({ block: 'center' }); };
-let code = '';
 
 async function api(path, opts = {}) {
   const r = await fetch(path, { headers: { 'content-type': 'application/json' }, ...opts });
@@ -19,34 +19,16 @@ async function api(path, opts = {}) {
   return body;
 }
 
-// ---- step 1: the code on the device's screen --------------------------------
+// The hotspot's password was the code: being on this network is the proof.
 
-$('code').addEventListener('input', (e) => { e.target.value = e.target.value.replace(/\D/g, ''); });
-$('b-code').onclick = async () => {
-  fail('e-code', '');
-  const c = $('code').value.trim();
-  if (c.length !== 8) return fail('e-code', 'Enter all eight digits.');
-  $('b-code').disabled = true;
-  try {
-    code = c;
-    await api('/api/setup/code', { method: 'POST', body: JSON.stringify({ code }) });
-    show('s-net');
-    await loadNetworks();
-  } catch (e) {
-    fail('e-code', e.message);
-  } finally {
-    $('b-code').disabled = false;
-  }
-};
-
-// ---- step 2: pick the network ------------------------------------------------
+// ---- pick the network ------------------------------------------------
 
 async function loadNetworks() {
   const ul = $('nets');
   ul.textContent = '';
   ul.innerHTML = '<li><button disabled style="color:var(--muted)">Looking for networks…</button></li>';
   try {
-    const nets = await api(`/api/setup/scan?code=${encodeURIComponent(code)}`);
+    const nets = await api('/api/setup/scan');
     ul.textContent = '';
     if (!nets.length) { ul.innerHTML = '<li><button disabled style="color:var(--muted)">No networks found.</button></li>'; return; }
     for (const n of nets) {
@@ -59,7 +41,7 @@ async function loadNetworks() {
     }
   } catch (e) {
     ul.innerHTML = '';
-    fail('e-code', e.message);
+    ul.innerHTML = '<li><button disabled style="color:var(--muted)">' + esc(e.message) + '</button></li>';
   }
 }
 $('b-rescan').onclick = () => { show('s-net'); loadNetworks(); };
@@ -87,7 +69,7 @@ $('b-join').onclick = async () => {
   try {
     // The device answers first, then drops the hotspot. If this fetch throws
     // because the link vanished mid-request, that is expected; keep going.
-    await api('/api/setup/join', { method: 'POST', body: JSON.stringify({ code, ssid, password: pass }) }).catch(() => null);
+    await api('/api/setup/join', { method: 'POST', body: JSON.stringify({ ssid, password: pass }) }).catch(() => null);
   } finally {
     $('b-join').disabled = false;
   }
@@ -105,7 +87,7 @@ async function awaitOutcome() {
       if (r.ok) {
         const d = await r.json();
         if (d.joined) { show('s-ok'); document.title = 'Connected'; return; }
-        if (d.retry) { $('why').textContent = d.detail || $('why').textContent; code = ''; $('code').value = ''; show('s-retry'); return; }
+        if (d.retry) { show('s-retry'); return; }
       }
       offline = 0;
     } catch {
@@ -116,7 +98,7 @@ async function awaitOutcome() {
   $('why').textContent = 'The device did not answer in time. It may have joined the network without confirming; check its screen.';
   show('s-retry');
 }
-$('b-retry').onclick = () => { show('s-code'); $('code').focus(); };
+$('b-retry').onclick = () => { show('s-net'); loadNetworks(); };
 
 // ---- helpers -----------------------------------------------------------------
 

@@ -15,7 +15,7 @@
 //! (`deploy/wifi.py`); this module only runs it and shows the result.
 
 use crate::app::App;
-use axum::extract::{Query, State};
+use axum::extract::{ConnectInfo, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
@@ -29,9 +29,10 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 
 pub const HOTSPOT_SSID: &str = "shoebill";
-/// The hotspot's own password. Not a secret: it protects the setup network
-/// from casual passers-by, and the one-time code is the real gate.
-pub const HOTSPOT_PASSWORD: &str = "pancakes";
+/// The hotspot's password is the one-time code: eight digits, made when setup
+/// starts, shown only on the device's screen, gone when it ends. Joining the
+/// hotspot is the proof that the person could see the screen — so the page
+/// needs no login and no code. The admin's passphrase never goes on the air.
 pub const HOTSPOT_IP: Ipv4Addr = Ipv4Addr::new(10, 99, 99, 1);
 /// How long the setup hotspot stays up with nobody finishing it.
 pub const IDLE_MINUTES: u64 = 10;
@@ -66,10 +67,16 @@ impl Setup {
     }
 }
 
+/// The admin, signed in; or the device's own screen app, which runs on
+/// loopback and is launched by a press of the button on the device.
+fn owner_or_device(app: &App, headers: &axum::http::HeaderMap, peer: SocketAddr) -> bool {
+    peer.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST) || !crate::web::require_headers(app, headers)
+}
+
 /// `POST /api/setup/start`: the admin, signed in, asks the device to open its
 /// setup hotspot. Answers with the code to read off the screen.
-pub async fn start_api(State(app): State<std::sync::Arc<App>>, headers: axum::http::HeaderMap) -> Response {
-    if crate::web::require_headers(&app, &headers) {
+pub async fn start_api(State(app): State<std::sync::Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: axum::http::HeaderMap) -> Response {
+    if !owner_or_device(&app, &headers, peer) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     if app.setup.active() {
@@ -82,16 +89,16 @@ pub async fn start_api(State(app): State<std::sync::Arc<App>>, headers: axum::ht
 }
 
 /// `GET /api/setup`: whether setup is running, and the code if so.
-pub async fn status_api(State(app): State<std::sync::Arc<App>>, headers: axum::http::HeaderMap) -> Response {
-    if crate::web::require_headers(&app, &headers) {
+pub async fn status_api(State(app): State<std::sync::Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: axum::http::HeaderMap) -> Response {
+    if !owner_or_device(&app, &headers, peer) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     Json(json!({ "active": app.setup.active(), "code": app.setup.code() })).into_response()
 }
 
 /// `POST /api/setup/stop`: end it early.
-pub async fn stop_api(State(app): State<std::sync::Arc<App>>, headers: axum::http::HeaderMap) -> Response {
-    if crate::web::require_headers(&app, &headers) {
+pub async fn stop_api(State(app): State<std::sync::Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: axum::http::HeaderMap) -> Response {
+    if !owner_or_device(&app, &headers, peer) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     match end(app).await {
@@ -144,8 +151,8 @@ pub async fn start(app: std::sync::Arc<App>) -> Result<String, String> {
     }
     let status = wifi_async(vec!["status".into()], None).await?;
     tracing::info!("Wi-Fi setup: radio is {:?}", status);
-    wifi_async(vec!["hotspot".into(), HOTSPOT_SSID.into(), HOTSPOT_PASSWORD.into()], None).await?;
     let code = new_code();
+    wifi_async(vec!["hotspot".into(), HOTSPOT_SSID.into(), code.clone()], None).await?;
     *app.setup.session.lock().unwrap() = Some(Session { code: code.clone() });
     let (tx, rx) = oneshot::channel::<()>();
     *app.setup.stop.lock().unwrap() = Some(tx);
@@ -204,7 +211,6 @@ fn portal(app: std::sync::Arc<App>) -> Router {
     Router::new()
         .route("/", get(page))
         .route("/setup.js", get(script))
-        .route("/api/setup/code", post(check_code))
         .route("/api/setup/scan", get(scan))
         .route("/api/setup/join", post(join))
         .route("/{*rest}", get(probe))
@@ -236,50 +242,14 @@ fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-/// Constant-time equality, so a guess does not reveal how close it was.
-fn constant_eq(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    let mut diff = a.len() ^ b.len();
-    for i in 0..a.len().max(b.len()) {
-        diff |= (*a.get(i).unwrap_or(&0) ^ *b.get(i).unwrap_or(&0)) as usize;
-    }
-    diff == 0
+/// True while the device is in setup mode; the page is otherwise a dead end.
+fn running(app: &App) -> bool {
+    app.setup.active()
 }
 
-fn code_ok(app: &App, given: &str) -> bool {
-    let s = app.setup.session.lock().unwrap();
-    match s.as_ref() {
-        Some(s) => constant_eq(s.code.trim(), given.trim()),
-        None => false,
-    }
-}
-
-#[derive(Deserialize)]
-struct CodeBody {
-    code: String,
-}
-
-/// The phone proves it can see the device's screen. Nothing else is
-/// available until it has.
-async fn check_code(State(app): State<std::sync::Arc<App>>, Json(b): Json<CodeBody>) -> Response {
-    if !app.setup.active() {
+async fn scan(State(app): State<std::sync::Arc<App>>) -> Response {
+    if !running(&app) {
         return (StatusCode::GONE, Json(json!({"error": "Wi-Fi setup is not running on the device"}))).into_response();
-    }
-    if code_ok(&app, &b.code) {
-        Json(json!({"ok": true})).into_response()
-    } else {
-        (StatusCode::UNAUTHORIZED, Json(json!({"error": "That code does not match the one on the device's screen"}))).into_response()
-    }
-}
-
-#[derive(Deserialize)]
-struct Signed {
-    code: String,
-}
-
-async fn scan(State(app): State<std::sync::Arc<App>>, Query(q): Query<Signed>) -> Response {
-    if !code_ok(&app, &q.code) {
-        return StatusCode::UNAUTHORIZED.into_response();
     }
     match wifi_async(vec!["scan".into()], None).await {
         Ok(v) => Json(v).into_response(),
@@ -289,7 +259,6 @@ async fn scan(State(app): State<std::sync::Arc<App>>, Query(q): Query<Signed>) -
 
 #[derive(Deserialize)]
 struct JoinBody {
-    code: String,
     ssid: String,
     /// Empty for an open network.
     password: String,
@@ -299,8 +268,8 @@ struct JoinBody {
 /// brings the hotspot back if it fails, so the phone keeps its link to the
 /// device either way and the page can say what happened.
 async fn join(State(app): State<std::sync::Arc<App>>, Json(b): Json<JoinBody>) -> Response {
-    if !code_ok(&app, &b.code) {
-        return StatusCode::UNAUTHORIZED.into_response();
+    if !running(&app) {
+        return (StatusCode::GONE, Json(json!({"error": "Wi-Fi setup is not running on the device"}))).into_response();
     }
     if b.ssid.trim().is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "Choose a network"}))).into_response();

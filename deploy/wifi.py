@@ -139,18 +139,30 @@ def stop():
     Waits for the client connection so the caller is told the truth."""
     if hotspot_up():
         nm("connection", "down", HOTSPOT_CON, check=False)
-    rc, out = nm("device", "connect", "wlan0", check=False, timeout=90)
-    ip = None
-    for _ in range(30):
-        ip = wlan_ip()
+        time.sleep(2)
+    # Ask NetworkManager to activate a registered network itself, by preference
+    # order. "device connect" alone would happily keep the hotspot up.
+    registered = [c for c in wifi_cons() if c != HOTSPOT_CON]
+    if not registered:
+        ids = [l.split(":")[0] for l in nm("connection", "show").splitlines() if l]
+        registered = [c for c in ids if c.startswith(MANAGED_PREFIX) or c.startswith("netplan-wlan0-") or c == "iphone-hotspot"]
+    last = ""
+    for con in registered:
+        rc, out = nm("connection", "up", con, check=False, timeout=90)
+        last = out
+        ip = None
+        for _ in range(20):
+            ip = wlan_ip()
+            if ip and ip != HOTSPOT_IP:
+                break
+            time.sleep(1)
         if ip and ip != HOTSPOT_IP:
             break
-        time.sleep(1)
     if ip and ip != HOTSPOT_IP:
         log(f"hotspot stopped; client mode at {ip}")
         return {"ok": True, "ip": ip}
     # No known network in reach: the radio is idle, not stranded. Say so.
-    log("hotspot stopped; no registered network in reach")
+    log(f"hotspot stopped; no registered network in reach ({last[:80]})")
     return {"ok": False, "ip": None, "error": "no registered network in reach"}
 
 
