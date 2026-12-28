@@ -103,13 +103,19 @@ def ensure_profile(ssid, psk):
            "802-11-wireless-security.key-mgmt", "wpa-psk", "802-11-wireless-security.psk", psk,
            "802-11-wireless-security.proto", "rsn", "802-11-wireless-security.pairwise", "ccmp",
            "802-11-wireless-security.group", "ccmp",
+           # WPA2 only, never WPA3: iOS prefers SAE when an AP advertises WPA3,
+           # and the brcmfmac firmware cannot do SAE in AP mode, so the phone
+           # gives up with no handshake and no log ("failed to join").
+           "802-11-wireless-security.key-mgmt", "wpa-psk", "802-11-wireless-security.wps-method", "0",
            "ipv4.method", "shared", "ipv4.addresses", f"{HOTSPOT_IP}/24",
            "connection.autoconnect", "no")
         log(f"created hotspot profile '{ssid}'")
     else:
         nm("connection", "modify", HOTSPOT_CON, "wifi.ssid", ssid, "802-11-wireless-security.psk", psk,
            "802-11-wireless-security.proto", "rsn", "802-11-wireless-security.pairwise", "ccmp",
-           "802-11-wireless-security.group", "ccmp")
+           "802-11-wireless-security.group", "ccmp",
+           # Clear any WPA3/SAE settings an older profile carried (see above).
+           "802-11-wireless-security.key-mgmt", "wpa-psk", "802-11-wireless-security.wps-method", "0")
 
 
 def hotspot(ssid, psk):
@@ -122,6 +128,13 @@ def hotspot(ssid, psk):
     for c in wifi_cons():
         if c != HOTSPOT_CON:
             nm("connection", "down", c, check=False)
+    # If the hotspot was up before and is being re-armed (new code), take it
+    # fully down first. Bouncing the profile while it is active leaves the
+    # firmware AP advertising but refusing every client, with no log.
+    if HOTSPOT_CON in [l.split(":")[0] for l in nm("connection", "show", "--active").splitlines()]:
+        nm("connection", "down", HOTSPOT_CON, check=False)
+        nm("device", "disconnect", "wlan0", check=False)
+        time.sleep(2)
     rc, out = nm("connection", "up", HOTSPOT_CON, check=False, timeout=30)
     if rc != 0:
         raise Fail(f"could not start the hotspot: {out[:160]}")
