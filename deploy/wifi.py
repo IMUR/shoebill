@@ -298,24 +298,33 @@ def join(ssid, psk):
     name = MANAGED_PREFIX + re.sub(r"[^A-Za-z0-9_-]", "_", ssid)[:40]
     if name in con_names():
         nm("connection", "delete", name)
+    # Create with autoconnect OFF: if it were on, NM's autoconnect would start
+    # joining the moment the hotspot drops and our explicit `connection up`
+    # below would cancel its 4-way handshake and restart it mid-swap. We run
+    # exactly ONE activation; autoconnect is enabled once verified.
     args = ["connection", "add", "type", "wifi", "ifname", "wlan0", "con-name", name,
-            "wifi.ssid", ssid, "connection.autoconnect", "yes", "connection.autoconnect-priority", "10"]
+            "wifi.ssid", ssid, "connection.autoconnect", "no", "connection.autoconnect-priority", "10"]
     if psk:
         args += ["wifi-sec.key-mgmt", "wpa-psk", "wifi-sec.psk", psk]
     nm(*args)
 
     for c in wifi_cons():
         nm("connection", "down", c, check=False)
-    time.sleep(1.5)
-    rc, out = nm("connection", "up", name, check=False, timeout=60)
+    for _ in range(20):
+        if not wifi_cons():
+            break
+        time.sleep(0.5)
+    time.sleep(2)  # let firmware finish leaving AP mode before STA association
+    rc, out = nm("connection", "up", name, check=False, timeout=45)
     ip = wlan_ip() if rc == 0 else None
-    for _ in range(6):
+    for _ in range(5):
         if ip and ip != HOTSPOT_IP:
             break
         time.sleep(1)
         ip = wlan_ip()
 
     if rc == 0 and ip and ip != HOTSPOT_IP:
+        nm("connection", "modify", name, "connection.autoconnect", "yes", check=False)
         log(f"joined {ssid!r} at {ip}")
         return {"ok": True, "ip": ip}
 
