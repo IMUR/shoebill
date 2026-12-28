@@ -134,35 +134,50 @@ def hotspot(ssid, psk):
     return {"ok": True, "ip": HOTSPOT_IP}
 
 
+def registered_clients():
+    """Registered client networks, highest NetworkManager priority first.
+    The hotspot profile is never among them."""
+    out = []
+    for line in nm("connection", "show").splitlines():
+        name = line.split(":")[0]
+        if not name or name == HOTSPOT_CON or name == "lo":
+            continue
+        if ":802-11-wireless:" not in nm("connection", "show", "--active") and \
+           "802-11-wireless" not in nm("connection", "show", name):
+            continue
+        try:
+            pri = int(nm("connection", "show", name).split("connection.autoconnect-priority:")[1].splitlines()[0].strip() or 0)
+        except Exception:
+            pri = 0
+        out.append((pri, name))
+    return [n for _, n in sorted(out, reverse=True)]
+
+
 def stop():
-    """Hotspot off, and back on a registered network if one is in reach.
-    Waits for the client connection so the caller is told the truth."""
+    """Hotspot off, then back to a registered network — tried in the order
+    NetworkManager itself prefers them, stopping at the first one that gets an
+    address. Never parks the device on a network that is not there."""
     if hotspot_up():
         nm("connection", "down", HOTSPOT_CON, check=False)
         time.sleep(2)
-    # Ask NetworkManager to activate a registered network itself, by preference
-    # order. "device connect" alone would happily keep the hotspot up.
-    registered = [c for c in wifi_cons() if c != HOTSPOT_CON]
-    if not registered:
-        ids = [l.split(":")[0] for l in nm("connection", "show").splitlines() if l]
-        registered = [c for c in ids if c.startswith(MANAGED_PREFIX) or c.startswith("netplan-wlan0-") or c == "iphone-hotspot"]
-    last = ""
-    for con in registered:
-        rc, out = nm("connection", "up", con, check=False, timeout=90)
-        last = out
-        ip = None
-        for _ in range(20):
+    tried = []
+    for con in registered_clients():
+        if wifi_cons():
+            break
+        nm("connection", "up", con, check=False, timeout=90)
+        for _ in range(25):
             ip = wlan_ip()
             if ip and ip != HOTSPOT_IP:
                 break
             time.sleep(1)
+        ip = wlan_ip()
         if ip and ip != HOTSPOT_IP:
-            break
-    if ip and ip != HOTSPOT_IP:
-        log(f"hotspot stopped; client mode at {ip}")
-        return {"ok": True, "ip": ip}
-    # No known network in reach: the radio is idle, not stranded. Say so.
-    log(f"hotspot stopped; no registered network in reach ({last[:80]})")
+            ssid = status().get("ssid")
+            log(f"hotspot stopped; on {ssid!r} at {ip}")
+            return {"ok": True, "ip": ip, "ssid": ssid}
+        tried.append(con)
+        nm("connection", "down", con, check=False)
+    log(f"hotspot stopped; none of the registered networks in reach (tried {tried})")
     return {"ok": False, "ip": None, "error": "no registered network in reach"}
 
 

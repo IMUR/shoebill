@@ -15,7 +15,7 @@
 //! (`deploy/wifi.py`); this module only runs it and shows the result.
 
 use crate::app::App;
-use axum::extract::{ConnectInfo, State};
+use axum::extract::State;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
@@ -69,13 +69,19 @@ impl Setup {
 
 /// The admin, signed in; or the device's own screen app, which runs on
 /// loopback and is launched by a press of the button on the device.
-fn owner_or_device(app: &App, headers: &axum::http::HeaderMap, peer: SocketAddr) -> bool {
-    peer.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST) || !crate::web::require_headers(app, headers)
+fn owner_or_device(app: &App, headers: &axum::http::HeaderMap, peer: Option<SocketAddr>) -> bool {
+    // From the device itself: its screen app, launched by the button on the device.
+    if peer.map(|p| p.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST)).unwrap_or(false) {
+        return true;
+    }
+    !crate::web::require_headers(app, headers)
 }
 
 /// `POST /api/setup/start`: the admin, signed in, asks the device to open its
 /// setup hotspot. Answers with the code to read off the screen.
-pub async fn start_api(State(app): State<std::sync::Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: axum::http::HeaderMap) -> Response {
+pub async fn start_api(State(app): State<std::sync::Arc<App>>, parts: axum::http::request::Parts, headers: axum::http::HeaderMap) -> Response {
+    // `into_make_service_with_connect_info` stores the peer wrapped in ConnectInfo.
+    let peer = parts.extensions.get::<axum::extract::ConnectInfo<SocketAddr>>().map(|c| c.0);
     if !owner_or_device(&app, &headers, peer) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
@@ -89,7 +95,9 @@ pub async fn start_api(State(app): State<std::sync::Arc<App>>, ConnectInfo(peer)
 }
 
 /// `GET /api/setup`: whether setup is running, and the code if so.
-pub async fn status_api(State(app): State<std::sync::Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: axum::http::HeaderMap) -> Response {
+pub async fn status_api(State(app): State<std::sync::Arc<App>>, parts: axum::http::request::Parts, headers: axum::http::HeaderMap) -> Response {
+    // `into_make_service_with_connect_info` stores the peer wrapped in ConnectInfo.
+    let peer = parts.extensions.get::<axum::extract::ConnectInfo<SocketAddr>>().map(|c| c.0);
     if !owner_or_device(&app, &headers, peer) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
@@ -97,7 +105,9 @@ pub async fn status_api(State(app): State<std::sync::Arc<App>>, ConnectInfo(peer
 }
 
 /// `POST /api/setup/stop`: end it early.
-pub async fn stop_api(State(app): State<std::sync::Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: axum::http::HeaderMap) -> Response {
+pub async fn stop_api(State(app): State<std::sync::Arc<App>>, parts: axum::http::request::Parts, headers: axum::http::HeaderMap) -> Response {
+    // `into_make_service_with_connect_info` stores the peer wrapped in ConnectInfo.
+    let peer = parts.extensions.get::<axum::extract::ConnectInfo<SocketAddr>>().map(|c| c.0);
     if !owner_or_device(&app, &headers, peer) {
         return StatusCode::UNAUTHORIZED.into_response();
     }

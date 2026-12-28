@@ -80,8 +80,12 @@ def main():
                                 launch_command="python3 " + os.path.abspath(__file__),
                                 launch_cwd=os.path.dirname(os.path.abspath(__file__)), exit_gesture="long_press")
     proxy.register()
-    if not proxy.acquire_foreground(timeout_sec=5.0):
-        print("could not get the screen"); return 1
+    try:
+        proxy.acquire_foreground(timeout_sec=5.0)
+    except Exception as e:
+        print(f"could not get the screen: {e}")
+        return 1
+    got_screen = True
     proxy.start_event_listener()
 
     state = {"exit": False}
@@ -147,6 +151,10 @@ def main():
     finally:
         try:
             proxy.release_focus()
+        except Exception as e:
+            print(f"could not release the screen: {e}")
+        try:
+            proxy.prepare_exit()
         except Exception:
             pass
 

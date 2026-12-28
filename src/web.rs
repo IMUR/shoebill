@@ -57,7 +57,12 @@ pub fn router(app: Arc<App>) -> Router {
     let clips = app.cfg().paths.clips_dir.join("By_Date");
     // Sign-in, sign-out and the session check stand outside the login, so a
     // browser that is not signed in can reach them.
+    // These check for themselves: a signed-in admin, or a request from the
+    // device itself (its screen app, launched by the button on the device).
     let public = Router::new()
+        .route("/api/setup/start", post(crate::setup::start_api))
+        .route("/api/setup", get(crate::setup::status_api))
+        .route("/api/setup/stop", post(crate::setup::stop_api))
         .route("/api/setup/done", get(crate::setup::done_api))
         .route("/api/signin", post(signin))
         .route("/api/signout", post(signout))
@@ -87,9 +92,6 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/detections/{id}", get(screens::detection).delete(delete_detection))
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/credentials", put(credentials))
-        .route("/api/setup/start", post(crate::setup::start_api))
-        .route("/api/setup", get(crate::setup::status_api))
-        .route("/api/setup/stop", post(crate::setup::stop_api))
         .route("/api/location/preview", get(location_preview))
         .route("/api/activity", get(activity))
         .route("/api/system", get(system))
@@ -1184,6 +1186,23 @@ mod tests {
         // The log names the phone, not the proxy.
         let last = w.app.db.recent_events(1).pop().unwrap();
         assert_eq!(last.detail, "203.0.113.9");
+    }
+
+    #[tokio::test]
+    async fn wifi_setup_is_for_the_owner_or_the_device_itself() {
+        let w = owned("setup-gate");
+        // No credentials, not from loopback: refused. (The test harness has no peer
+        // address, so it is the "stranger on the LAN" case.)
+        assert_eq!(send(&w, "POST", "/api/setup/start", Some(json!({})), &[]).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(send(&w, "GET", "/api/setup", None, &[]).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(send(&w, "POST", "/api/setup/stop", Some(json!({})), &[]).await.0, StatusCode::UNAUTHORIZED);
+        // The owner's own credentials: allowed (it will fail to find the helper on a
+        // dev box, but the gate must let it through to try).
+        let basic = base64::engine::general_purpose::STANDARD.encode("fella:pancakes");
+        let (status, _, _) = send(&w, "GET", "/api/setup", None, &[("authorization", format!("Basic {basic}"))]).await;
+        assert_eq!(status, StatusCode::OK, "the owner may ask the setup status");
+        // `/done` is public by design: it says only whether a network was joined.
+        assert_eq!(send(&w, "GET", "/api/setup/done", None, &[]).await.0, StatusCode::OK);
     }
 
     #[tokio::test]
