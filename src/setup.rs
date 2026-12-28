@@ -1,18 +1,20 @@
 //! Wi-Fi setup over the device's own hotspot.
 //!
-//! When the admin asks for it (from Settings, or from the Whisplay's screen),
-//! the root helper brings up a hotspot named `shoebill`, and this module
-//! serves the page a phone sees after joining it. The radio is the hotspot
-//! for as long as this runs, so the device is not scanning or joining
-//! anything meanwhile — there is one radio, and this is its only job.
+//! When the admin asks for it (from the Whisplay's screen app, or signed in on
+//! the API), the root helper brings up a hotspot named `shoebill` whose password
+//! is an eight-digit one-time code. The code is shown on the device's screen;
+//! joining the hotspot is the proof that the person can see it, so the portal
+//! page itself has no login.
 //!
-//! The gate is a one-time code shown on the device's screen: eight digits,
-//! made when setup starts, gone when it ends. The hotspot password is a
-//! separate, non-secret value (it is broadcast to anyone in radio range), so
-//! the admin's passphrase is never put on the air.
+//! On the hotspot, `wifi.py` points every DNS answer at the device and adds a
+//! small nftables rule that sends port-80 traffic arriving on `wlan0` straight
+//! to this module's portal server on `10.99.99.1:8091`. Caddy is not involved,
+//! so every captive-portal probe reaches the page whatever its `Host` header is.
 //!
-//! Everything that touches the network goes through the root helper
-//! (`deploy/wifi.py`); this module only runs it and shows the result.
+//! Everything that touches the radio goes through the root helper
+//! (`deploy/wifi.py`). `Setup` keeps one explicit record of what is happening
+//! (hotspot up, joining a network, or ended) so status and outcome answers come
+//! from what the server actually did, never from the activity log.
 
 use crate::app::App;
 use axum::extract::State;
@@ -29,27 +31,43 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 
 pub const HOTSPOT_SSID: &str = "shoebill";
-/// The hotspot's password is the one-time code: eight digits, made when setup
-/// starts, shown only on the device's screen, gone when it ends. Joining the
-/// hotspot is the proof that the person could see the screen — so the page
-/// needs no login and no code. The admin's passphrase never goes on the air.
 pub const HOTSPOT_IP: Ipv4Addr = Ipv4Addr::new(10, 99, 99, 1);
 /// How long the setup hotspot stays up with nobody finishing it.
 pub const IDLE_MINUTES: u64 = 10;
-/// Where Caddy forwards the hotspot's requests. Loopback only.
+/// Where the portal page listens on the hotspot address; `wifi.py` redirects
+/// the hotspot's port-80 traffic here.
 pub const PORTAL_PORT: u16 = 8091;
 const HELPER: &str = "/usr/local/bin/shoebill-wifi";
 
-/// What the device is doing about Wi-Fi setup right now.
 #[derive(Default)]
 pub struct Setup {
-    session: Mutex<Option<Session>>,
-    /// Signals the page server to stop. Interior-mutable: `end` takes `&App`.
-    stop: std::sync::Mutex<Option<oneshot::Sender<()>>>,
+    inner: Mutex<Inner>,
+    /// One radio: never run two helper operations at the same time.
+    radio: tokio::sync::Mutex<()>,
+    /// Tells the page server (and its idle timer) to stop. The caller of
+    /// `end` (or a successful `join`) owns the radio teardown itself.
+    stop: Mutex<Option<oneshot::Sender<()>>>,
+}
+
+#[derive(Default)]
+struct Inner {
+    session: Option<Session>,
+    /// How the last session ended, so a phone that reaches the main app on the
+    /// new Wi-Fi can still learn the result.
+    last_end: Option<End>,
 }
 
 struct Session {
     code: String,
+    /// True while the helper is trying to join a chosen network. The hotspot
+    /// is down for the duration of this attempt.
+    joining: bool,
+    /// Why the last join attempt failed, when the hotspot is back up.
+    error: Option<String>,
+}
+
+struct End {
+    joined: bool,
 }
 
 impl Setup {
@@ -58,35 +76,57 @@ impl Setup {
     }
 
     pub fn active(&self) -> bool {
-        self.session.lock().unwrap().is_some()
+        self.inner.lock().unwrap().session.is_some()
     }
 
-    /// The code to show on the device's screen, when setup is running.
-    pub fn code(&self) -> Option<String> {
-        self.session.lock().unwrap().as_ref().map(|s| s.code.clone())
+    fn status_value(&self) -> Value {
+        match self.inner.lock().unwrap().session.as_ref() {
+            Some(s) => json!({
+                "active": true,
+                "code": s.code,
+                "phase": if s.joining { "joining" } else { "hotspot" },
+            }),
+            None => json!({ "active": false, "code": Value::Null }),
+        }
+    }
+
+    /// What `/api/setup/done` answers, on both the portal and the main server:
+    /// - `joining`: a join is still running; keep waiting.
+    /// - `hotspot`: hotspot is up and nobody has submitted a network; keep waiting.
+    /// - `failed`: join failed and the hotspot is back with the same code (`retry`).
+    /// - `joined`: device joined a network and left setup (`joined`).
+    /// - `ended`: setup ended (timeout, cancel) without joining.
+    fn done_value(&self) -> Value {
+        let inner = self.inner.lock().unwrap();
+        match inner.session.as_ref() {
+            Some(s) if s.joining => json!({"joined": false, "joining": true, "retry": false, "state": "joining"}),
+            Some(s) => match s.error.as_ref() {
+                Some(e) => json!({"joined": false, "joining": false, "retry": true, "state": "failed", "error": e}),
+                None => json!({"joined": false, "joining": false, "retry": false, "state": "hotspot"}),
+            },
+            None => match inner.last_end.as_ref() {
+                Some(e) if e.joined => json!({"joined": true, "joining": false, "retry": false, "state": "joined"}),
+                _ => json!({"joined": false, "joining": false, "retry": false, "state": "ended"}),
+            },
+        }
     }
 }
 
-/// The admin, signed in; or the device's own screen app, which runs on
-/// loopback and is launched by a press of the button on the device.
+/// The admin, signed in; or the device's own screen app on loopback.
 fn owner_or_device(app: &App, headers: &axum::http::HeaderMap, peer: Option<SocketAddr>) -> bool {
-    // From the device itself: its screen app, launched by the button on the device.
     if peer.map(|p| p.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST)).unwrap_or(false) {
         return true;
     }
     !crate::web::require_headers(app, headers)
 }
 
-/// `POST /api/setup/start`: the admin, signed in, asks the device to open its
-/// setup hotspot. Answers with the code to read off the screen.
+fn peer_of(parts: &axum::http::request::Parts) -> Option<SocketAddr> {
+    parts.extensions.get::<axum::extract::ConnectInfo<SocketAddr>>().map(|c| c.0)
+}
+
 pub async fn start_api(State(app): State<std::sync::Arc<App>>, parts: axum::http::request::Parts, headers: axum::http::HeaderMap) -> Response {
-    // `into_make_service_with_connect_info` stores the peer wrapped in ConnectInfo.
-    let peer = parts.extensions.get::<axum::extract::ConnectInfo<SocketAddr>>().map(|c| c.0);
-    if !owner_or_device(&app, &headers, peer) {
+    if !owner_or_device(&app, &headers, peer_of(&parts)) {
         return StatusCode::UNAUTHORIZED.into_response();
-    }
-    if app.setup.active() {
-        return Json(json!({ "ok": true, "code": app.setup.code(), "already": true })).into_response();
     }
     match start(app).await {
         Ok(code) => Json(json!({ "ok": true, "code": code })).into_response(),
@@ -94,21 +134,15 @@ pub async fn start_api(State(app): State<std::sync::Arc<App>>, parts: axum::http
     }
 }
 
-/// `GET /api/setup`: whether setup is running, and the code if so.
 pub async fn status_api(State(app): State<std::sync::Arc<App>>, parts: axum::http::request::Parts, headers: axum::http::HeaderMap) -> Response {
-    // `into_make_service_with_connect_info` stores the peer wrapped in ConnectInfo.
-    let peer = parts.extensions.get::<axum::extract::ConnectInfo<SocketAddr>>().map(|c| c.0);
-    if !owner_or_device(&app, &headers, peer) {
+    if !owner_or_device(&app, &headers, peer_of(&parts)) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    Json(json!({ "active": app.setup.active(), "code": app.setup.code() })).into_response()
+    Json(app.setup.status_value()).into_response()
 }
 
-/// `POST /api/setup/stop`: end it early.
 pub async fn stop_api(State(app): State<std::sync::Arc<App>>, parts: axum::http::request::Parts, headers: axum::http::HeaderMap) -> Response {
-    // `into_make_service_with_connect_info` stores the peer wrapped in ConnectInfo.
-    let peer = parts.extensions.get::<axum::extract::ConnectInfo<SocketAddr>>().map(|c| c.0);
-    if !owner_or_device(&app, &headers, peer) {
+    if !owner_or_device(&app, &headers, peer_of(&parts)) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     match end(app).await {
@@ -122,7 +156,9 @@ async fn wifi_async(args: Vec<String>, stdin: Option<String>) -> Result<Value, S
     tokio::task::spawn_blocking(move || {
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         wifi(&refs, stdin.as_deref())
-    }).await.map_err(|e| e.to_string())?
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Ask the helper for something. Passphrase, when there is one, goes in on
@@ -139,11 +175,18 @@ fn wifi(args: &[&str], stdin: Option<&str>) -> Result<Value, String> {
     if out.status.success() {
         serde_json::from_slice(&out.stdout).map_err(|e| format!("helper answer not understood: {e}"))
     } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().trim_start_matches('{').trim_end_matches('}').to_string())
+        let text = String::from_utf8_lossy(&out.stderr);
+        let trimmed = text.trim();
+        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+            if let Some(msg) = v.get("error").and_then(Value::as_str) {
+                return Err(msg.to_string());
+            }
+        }
+        Err(if trimmed.is_empty() { format!("helper exited with {}", out.status) } else { trimmed.to_string() })
     }
 }
 
-/// Eight digits, in two groups of four, easy to read off a small screen.
+/// Eight digits, no spaces, typed exactly as shown on the screen.
 fn new_code() -> String {
     let bytes = crate::signin::random_bytes(4);
     let n = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) % 100_000_000;
@@ -151,71 +194,91 @@ fn new_code() -> String {
 }
 
 /// Bring the hotspot up and start the portal. Returns once the radio is the
-/// hotspot. Calling it again while it runs just returns the current code.
+/// hotspot and the page is listening. Calling it again while it runs returns
+/// the current code.
 pub async fn start(app: std::sync::Arc<App>) -> Result<String, String> {
-    {
-        let s = app.setup.session.lock().unwrap();
-        if let Some(s) = s.as_ref() {
+    if let Some(s) = app.setup.inner.lock().unwrap().session.as_ref() {
+        if !s.joining {
             return Ok(s.code.clone());
         }
     }
-    let status = wifi_async(vec!["status".into()], None).await?;
-    tracing::info!("Wi-Fi setup: radio is {:?}", status);
+    let _guard = app.setup.radio.lock().await;
+    // Someone else may have started while we waited for the radio.
+    if let Some(s) = app.setup.inner.lock().unwrap().session.as_ref() {
+        return Ok(s.code.clone());
+    }
+
     let code = new_code();
     wifi_async(vec!["hotspot".into(), HOTSPOT_SSID.into(), code.clone()], None).await?;
-    *app.setup.session.lock().unwrap() = Some(Session { code: code.clone() });
+
+    // Bind before declaring setup active so a listen failure cleans up instead
+    // of leaving a hotspot nobody can reach.
+    let addr = SocketAddr::new(IpAddr::V4(HOTSPOT_IP), PORTAL_PORT);
+    let listener = match tokio::net::TcpListener::bind(addr).await {
+        Ok(l) => l,
+        Err(e) => {
+            let _ = wifi_async(vec!["stop".into()], None).await;
+            return Err(format!("setup page could not listen on {addr}: {e}"));
+        }
+    };
+
+    {
+        let mut inner = app.setup.inner.lock().unwrap();
+        inner.session = Some(Session { code: code.clone(), joining: false, error: None });
+        inner.last_end = None;
+    }
     let (tx, rx) = oneshot::channel::<()>();
     *app.setup.stop.lock().unwrap() = Some(tx);
+
     let a = app.clone();
     tokio::spawn(async move {
-        // Loopback only: Caddy owns port 80 on every interface and forwards the
-        // hotspot's requests here (see the portal block in the Caddyfile). The
-        // page is thus reachable only through Caddy, only on the hotspot.
-        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), PORTAL_PORT);
-        match tokio::net::TcpListener::bind(addr).await {
-            Ok(l) => {
-                tracing::info!("Wi-Fi setup page on http://{HOTSPOT_IP} (served via 127.0.0.1:{PORTAL_PORT})");
-                let server = axum::serve(l, portal(a.clone()).into_make_service_with_connect_info::<SocketAddr>());
-                tokio::select! {
-                    _ = server => {}
-                    _ = rx => {}
-                    _ = tokio::time::sleep(Duration::from_secs(IDLE_MINUTES * 60)) => {
-                        tracing::info!("Wi-Fi setup: nobody finished, ending");
-                    }
-                }
+        let server = axum::serve(listener, portal(a.clone()).into_make_service_with_connect_info::<SocketAddr>());
+        tokio::select! {
+            _ = server => {}
+            // An explicit end or a successful join owns teardown; just stop serving.
+            _ = rx => {}
+            _ = tokio::time::sleep(Duration::from_secs(IDLE_MINUTES * 60)) => {
+                tracing::info!("Wi-Fi setup: nobody finished, ending");
+                let _ = end(a).await;
             }
-            Err(e) => tracing::error!("Wi-Fi setup page could not listen on {addr}: {e}"),
         }
-        finish(&a).await;
     });
     app.log("info", "Wi-Fi setup started", "hotspot 'shoebill' is up; the code is on the device's screen");
     Ok(code)
 }
 
-/// End setup: the page stops, the hotspot goes, the radio goes back to a
-/// registered network if one is in reach. Safe to call at any time.
+/// End setup and return the radio to a registered network. Idempotent: only
+/// the first caller tears anything down, and it waits for the helper to
+/// finish. Safe to call even if setup is not running.
 pub async fn end(app: std::sync::Arc<App>) -> Result<(), String> {
-    // Take the sender out and drop the lock before awaiting: a MutexGuard is
-    // not Send, and this future runs on the multithreaded runtime.
-    let tx = app.setup.stop.lock().unwrap().take();
-    if let Some(tx) = tx {
+    if let Some(tx) = app.setup.stop.lock().unwrap().take() {
         let _ = tx.send(());
-        Ok(())
-    } else {
-        finish(&app).await;
-        Ok(())
     }
-}
-
-async fn finish(app: &std::sync::Arc<App>) {
-    let had = app.setup.session.lock().unwrap().take().is_some();
-    if had {
+    let taken = {
+        let mut inner = app.setup.inner.lock().unwrap();
+        let had = inner.session.take().is_some();
+        if had {
+            inner.last_end = Some(End { joined: false });
+        }
+        had
+    };
+    if !taken {
+        return Ok(());
+    }
+    // Run inside its own task so teardown finishes even if the HTTP caller
+    // hangs up early; wait on it here so /stop returns when it is really done.
+    let a = app.clone();
+    tokio::spawn(async move {
+        let _guard = a.setup.radio.lock().await;
         let r = wifi_async(vec!["stop".into()], None).await;
-        app.log("info", "Wi-Fi setup ended", &r.map(|v| v.to_string()).unwrap_or_else(|e| e));
-    }
+        a.log("info", "Wi-Fi setup ended", &r.as_ref().map(|v| v.to_string()).unwrap_or_else(|e| e.clone()));
+        r.map(|_| ())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
-// ---- the page and its three actions ----------------------------------------
+// ---- the page and its actions ----------------------------------------------
 
 fn portal(app: std::sync::Arc<App>) -> Router {
     Router::new()
@@ -223,13 +286,14 @@ fn portal(app: std::sync::Arc<App>) -> Router {
         .route("/setup.js", get(script))
         .route("/api/setup/scan", get(scan))
         .route("/api/setup/join", post(join))
+        .route("/api/setup/done", get(done_api))
         .route("/{*rest}", get(probe))
         .with_state(app)
 }
 
-/// The captive-portal probes: iOS asks for `hotspot-detect.html` and expects
+/// Captive-portal probes: iOS asks for `hotspot-detect.html` and expects
 /// anything but "Success"; Android asks for `generate_204` and expects a
-/// redirect. Anything else under an unknown path gets the page.
+/// redirect. Anything else unknown gets the page.
 async fn probe(State(app): State<std::sync::Arc<App>>, axum::extract::OriginalUri(uri): axum::extract::OriginalUri) -> Response {
     let path = uri.path();
     if path.ends_with("generate_204") || path.ends_with("gen_204") {
@@ -252,13 +316,8 @@ fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-/// True while the device is in setup mode; the page is otherwise a dead end.
-fn running(app: &App) -> bool {
-    app.setup.active()
-}
-
 async fn scan(State(app): State<std::sync::Arc<App>>) -> Response {
-    if !running(&app) {
+    if !app.setup.active() {
         return (StatusCode::GONE, Json(json!({"error": "Wi-Fi setup is not running on the device"}))).into_response();
     }
     match wifi_async(vec!["scan".into()], None).await {
@@ -274,41 +333,154 @@ struct JoinBody {
     password: String,
 }
 
-/// Try the network. The helper verifies the connection before trusting it and
-/// brings the hotspot back if it fails, so the phone keeps its link to the
-/// device either way and the page can say what happened.
+/// Try the network. The helper leaves the hotspot, tries to join, and brings
+/// the hotspot back (with the same code) if it cannot. Answer the phone right
+/// away: the radio leaves the hotspot next.
 async fn join(State(app): State<std::sync::Arc<App>>, Json(b): Json<JoinBody>) -> Response {
-    if !running(&app) {
-        return (StatusCode::GONE, Json(json!({"error": "Wi-Fi setup is not running on the device"}))).into_response();
-    }
-    if b.ssid.trim().is_empty() {
+    let ssid = b.ssid.trim().to_string();
+    if ssid.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "Choose a network"}))).into_response();
     }
-    // The radio leaves the hotspot for this, so answer first, then act. The page
-    // polls `/done` once its Wi-Fi reconnects to the new network (or to the
-    // hotspot again, after a failure).
+    {
+        let mut inner = app.setup.inner.lock().unwrap();
+        match inner.session.as_mut() {
+            None => return (StatusCode::GONE, Json(json!({"error": "Wi-Fi setup is not running on the device"}))).into_response(),
+            Some(s) if s.joining => return (StatusCode::CONFLICT, Json(json!({"error": "Already trying a network"}))).into_response(),
+            Some(s) => {
+                s.joining = true;
+                s.error = None;
+            }
+        }
+    }
     let a = app.clone();
     tokio::spawn(async move {
-        let r = wifi_async(vec!["join".into(), b.ssid.trim().to_string()], Some(b.password.clone())).await;
-        let ok = r.is_ok();
-        a.log("info", if ok { "Wi-Fi joined" } else { "Wi-Fi could not be joined" }, &r.map(|v| v.to_string()).unwrap_or_else(|e| e));
-        if ok {
-            // The radio is on the new network now, so this page is gone from the
-            // phone's reach; end setup here rather than wait for the timer.
-            *a.setup.session.lock().unwrap() = None;
-            if let Some(tx) = a.setup.stop.lock().unwrap().take() { let _ = tx.send(()); }
+        let r = {
+            let _guard = a.setup.radio.lock().await;
+            wifi_async(vec!["join".into(), ssid], Some(b.password)).await
+        };
+        let mut inner = a.setup.inner.lock().unwrap();
+        // A long-press cancel while the join was running already claimed the session.
+        if inner.session.is_none() {
+            return;
+        }
+        match r {
+            Ok(v) => {
+                inner.session = None;
+                inner.last_end = Some(End { joined: true });
+                drop(inner);
+                if let Some(tx) = a.setup.stop.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                a.log("info", "Wi-Fi joined", &v.to_string());
+            }
+            Err(e) => {
+                if let Some(s) = inner.session.as_mut() {
+                    s.joining = false;
+                    s.error = Some(e.clone());
+                }
+                drop(inner);
+                a.log("info", "Wi-Fi could not be joined", &e);
+            }
         }
     });
     Json(json!({"started": true})).into_response()
 }
 
-/// `GET /api/setup/done`: what became of the last join attempt. Served by the
-/// main app, which the phone can reach once it is on the new network — the
-/// portal on the hotspot cannot be, by then. Public: it says only whether the
-/// device joined a network, nothing about which.
+/// `GET /api/setup/done` (both on the portal on the hotspot and on the main
+/// app, where a phone lands once it is on the new Wi-Fi). Public, CORS-open,
+/// and answers only how setup ended — nothing about the network or code.
 pub async fn done_api(State(app): State<std::sync::Arc<App>>) -> Response {
-    let last = app.db.recent_events(1).pop();
-    let joined = last.as_ref().map(|e| e.text == "Wi-Fi joined").unwrap_or(false);
-    let still_setup = app.setup.active();
-    Json(json!({"joined": joined && !still_setup, "retry": still_setup})).into_response()
+    ([(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"), (header::CACHE_CONTROL, "no-store")], Json(app.setup.done_value())).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    async fn get_portal(app: std::sync::Arc<App>, path: &str) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+        let req = Request::builder().method("GET").uri(path).body(Body::empty()).unwrap();
+        let resp = portal(app).oneshot(req).await.unwrap();
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap().to_vec();
+        (status, headers, bytes)
+    }
+
+    #[tokio::test]
+    async fn portal_answers_done_as_json_not_as_the_html_catch_all() {
+        let w = crate::testkit::empty("portal-done-json");
+        let (status, headers, body) = get_portal(w.app.clone(), "/api/setup/done").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers.get(header::CONTENT_TYPE).unwrap(), "application/json");
+        assert_eq!(headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(), "*");
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["state"], "ended");
+        assert_eq!(v["joined"], false);
+    }
+
+    #[tokio::test]
+    async fn portal_answers_captive_probes_and_unknown_paths_with_the_page() {
+        let w = crate::testkit::empty("portal-probes");
+        for path in ["/hotspot-detect.html", "/", "/some/random/url"] {
+            let (status, headers, body) = get_portal(w.app.clone(), path).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(headers.get(header::CONTENT_TYPE).unwrap().to_str().unwrap().starts_with("text/html"));
+            let text = String::from_utf8(body).unwrap();
+            assert!(text.contains("Set up Wi-Fi"), "{path}");
+            assert!(!text.contains("Success"), "{path}");
+        }
+        let (status, headers, _) = get_portal(w.app.clone(), "/generate_204").await;
+        assert!(status.is_redirection());
+        assert_eq!(headers.get(header::LOCATION).unwrap(), "http://10.99.99.1/");
+    }
+
+    #[tokio::test]
+    async fn done_state_comes_from_setup_not_from_later_log_lines() {
+        let w = crate::testkit::empty("done-state");
+        let s = &w.app.setup;
+        {
+            let mut inner = s.inner.lock().unwrap();
+            inner.session = Some(Session { code: "12345678".into(), joining: false, error: None });
+        }
+        assert_eq!(s.status_value()["phase"], "hotspot");
+        assert_eq!(s.done_value()["state"], "hotspot");
+        assert_eq!(s.done_value()["retry"], false);
+
+        s.inner.lock().unwrap().session.as_mut().unwrap().joining = true;
+        assert_eq!(s.status_value()["phase"], "joining");
+        assert_eq!(s.done_value()["joining"], true);
+        assert_eq!(s.done_value()["retry"], false);
+
+        {
+            let mut inner = s.inner.lock().unwrap();
+            let sess = inner.session.as_mut().unwrap();
+            sess.joining = false;
+            sess.error = Some("could not join".into());
+        }
+        assert_eq!(s.done_value()["retry"], true);
+        assert_eq!(s.done_value()["state"], "failed");
+
+        {
+            let mut inner = s.inner.lock().unwrap();
+            inner.session = None;
+            inner.last_end = Some(End { joined: true });
+        }
+        // Unrelated activity after the join must not change the answer.
+        w.app.log("info", "Signed in", "test");
+        assert_eq!(s.done_value()["joined"], true);
+        assert_eq!(s.done_value()["state"], "joined");
+        assert_eq!(s.active(), false);
+    }
+
+    #[tokio::test]
+    async fn ending_when_nothing_is_running_is_a_no_op() {
+        let w = crate::testkit::empty("end-noop");
+        // If this tried to run the helper it would fail on a dev machine.
+        assert_eq!(end(w.app.clone()).await, Ok(()));
+        assert_eq!(end(w.app.clone()).await, Ok(()));
+        assert_eq!(w.app.setup.done_value()["state"], "ended");
+    }
 }

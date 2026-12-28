@@ -7,12 +7,15 @@ IS the hotspot password — as large as the screen allows. When setup ends
 (joined, failed and restarted, or timed out) the screen says so and returns
 to the desktop.
 
-The server owns the hotspot; this only draws. The button is left to the
-daemon: a long press leaves this app, which also ends setup (see on_exit).
+The server owns the hotspot; this draws what the server reports and calls
+`/api/setup/stop` when you leave (long press, focus loss, SIGTERM). A long
+press therefore really turns the hotspot off and returns the radio to Wi-Fi.
 """
 import sys
 import time
 import socket
+import signal
+import threading
 import urllib.request
 import urllib.error
 import json
@@ -65,12 +68,12 @@ def ask_foreground_to_leave(socket_path):
         daemon_call(socket_path, "app.exit.request", {"app_id": who}, 3.0)
 
 
-def server(path, method="GET", body=None):
+def server(path, method="GET", body=None, timeout=30):
     """Call the Shoebill server on localhost. The device trusts its own loopback
     for this one action; the daemon launched us as the signed-in desktop."""
     req = urllib.request.Request(SERVER + path, method=method, data=json.dumps(body).encode() if body is not None else None,
                                  headers={"content-type": "application/json"})
-    with urllib.request.urlopen(req, timeout=90) as r:
+    with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read() or b"{}")
 
 
@@ -132,12 +135,15 @@ def main():
         state["exit"] = True
     proxy.on_exit_request(on_exit)
     proxy.on_focus_revoked(on_exit)
+    signal.signal(signal.SIGTERM, lambda *_: on_exit())
 
+    started = False
     try:
         show(proxy, frame("Wi-Fi setup", [("Starting the", 16, MUTED, 22), ("shoebill", 26, TEXT, 32), ("hotspot…", 16, MUTED, 22)], "one moment"))
         try:
-            r = server("/api/setup/start", "POST", {})
+            r = server("/api/setup/start", "POST", {}, timeout=45)
             code = r["code"]
+            started = True
         except urllib.error.HTTPError as e:
             detail = e.read().decode()[:80]
             show(proxy, frame("Wi-Fi setup", [("Could not start", 16, RED, 28), (detail, 12, MUTED, 20)], "hold the button to leave"))
@@ -152,32 +158,63 @@ def main():
 
         # The password is the code, typed exactly as shown: no spaces, no grouping.
         grouped = code
+        poll_errors = 0
         while not state["exit"]:
             try:
-                s = server("/api/setup")
+                s = server("/api/setup", timeout=10)
+                poll_errors = 0
             except Exception:
-                s = {"active": False}
+                # One slow poll is not the end of setup; only give up if the
+                # server stays silent for several seconds.
+                poll_errors += 1
+                if poll_errors >= 5:
+                    break
+                time.sleep(0.5)
+                continue
             if not s.get("active"):
                 break
-            img = Image.new("RGB", (W, H), BG)
-            d = ImageDraw.Draw(img)
-            d.text((W / 2, 20), "Wi-Fi setup", font=font(20), fill=TEXT, anchor="ma")
-            d.text((W / 2, 64), "Join this network", font=font(14, bold=False), fill=MUTED, anchor="ma")
-            d.text((W / 2, 88), "shoebill", font=font(30), fill=AMBER, anchor="ma")
-            d.text((W / 2, 138), "with this password", font=font(14, bold=False), fill=MUTED, anchor="ma")
-            d.text((W / 2, 176), grouped, font=font(34), fill=TEXT, anchor="ma")
-            d.text((W / 2, 232), "then follow the page", font=font(14, bold=False), fill=MUTED, anchor="ma")
-            d.text((W / 2, H - 22), "hold the button to cancel", font=font(12, bold=False), fill=MUTED, anchor="mm")
-            show(proxy, img)
+            if s.get("phase") == "joining":
+                show(proxy, frame("Wi-Fi setup", [("Joining", 18, MUTED, 28), ("your Wi-Fi…", 22, AMBER, 36), ("If it does not", 14, TEXT, 22), ("work, this code", 14, TEXT, 22), ("comes back.", 14, TEXT, 22)], "hold the button to cancel"))
+            else:
+                img = Image.new("RGB", (W, H), BG)
+                d = ImageDraw.Draw(img)
+                d.text((W / 2, 20), "Wi-Fi setup", font=font(20), fill=TEXT, anchor="ma")
+                d.text((W / 2, 64), "Join this network", font=font(14, bold=False), fill=MUTED, anchor="ma")
+                d.text((W / 2, 88), "shoebill", font=font(30), fill=AMBER, anchor="ma")
+                d.text((W / 2, 138), "with this password", font=font(14, bold=False), fill=MUTED, anchor="ma")
+                d.text((W / 2, 176), grouped, font=font(34), fill=TEXT, anchor="ma")
+                d.text((W / 2, 232), "then follow the page", font=font(14, bold=False), fill=MUTED, anchor="ma")
+                d.text((W / 2, H - 22), "hold the button to cancel", font=font(12, bold=False), fill=MUTED, anchor="mm")
+                show(proxy, img)
             for _ in range(10):  # poll twice a second, but leave the button responsive
                 if state["exit"]:
                     break
                 time.sleep(0.1)
 
-        # Setup ended: say which way, briefly, then let the desktop return.
+        if state["exit"] and started:
+            # You left on purpose: turn the hotspot off and return to Wi-Fi.
+            # The server finishes teardown even if we stop waiting on HTTP.
+            try:
+                show(proxy, frame("Wi-Fi setup", [("Turning the", 18, MUTED, 26), ("hotspot off…", 20, TEXT, 30)], "back to your Wi-Fi"))
+            except Exception:
+                pass
+            done = threading.Event()
+            def stop_server():
+                try:
+                    server("/api/setup/stop", "POST", {}, timeout=60)
+                except Exception as e:
+                    print(f"could not stop setup cleanly: {e}")
+                finally:
+                    done.set()
+            threading.Thread(target=stop_server, daemon=True).start()
+            done.wait(45)
+            return 0
+
+        # Setup ended on its own (joined, timed out, or server unreachable).
+        ok = False
         try:
-            d = server("/api/setup/done")
-            ok = d.get("joined")
+            d = server("/api/setup/done", timeout=5)
+            ok = bool(d.get("joined")) and d.get("state") == "joined"
         except Exception:
             ok = False
         if ok:
@@ -185,7 +222,7 @@ def main():
             time.sleep(3)
         else:
             show(proxy, frame("Wi-Fi setup", [("ended", 16, MUTED, 24)], ""))
-            time.sleep(1)
+            time.sleep(1.5)
         return 0
     finally:
         try:

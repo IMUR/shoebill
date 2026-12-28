@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Set up Wi-Fi · __SITE__</title>
 <style>
-  :root { --bg:#101518; --card:#182026; --line:#222c33; --edge:#3a4650; --text:#e9eef0; --soft:#c4cfd4; --muted:#9aa8b82; --amber:#f0b44c; --amber-bg:#2a2316; --red:#e8665a; --teal:#6cc3bf;
+  :root { --bg:#101518; --card:#182026; --line:#222c33; --edge:#3a4650; --text:#e9eef0; --soft:#c4cfd4; --muted:#9aa8b0; --amber:#f0b44c; --amber-bg:#2a2316; --red:#e8665a; --teal:#6cc3bf;
     --sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif; color-scheme: dark; }
   * { box-sizing: border-box; }
   body { margin:0; background:var(--bg); color:var(--text); font:16px/1.45 var(--sans); -webkit-font-smoothing:antialiased; }
@@ -60,19 +60,20 @@
   </section>
 
   <section id="s-wait" class="step">
-    <p class="lead">Connecting…</p>
-    <div class="card"><p class="hint" style="margin-top:0">This device will leave the <b>shoebill</b> network to join yours. This page will confirm when it has — it may take a minute.</p></div>
+    <p class="lead" id="wait-lead">Connecting to your Wi-Fi…</p>
+    <div class="card"><p class="hint" style="margin-top:0">This device is leaving the <b>shoebill</b> network to join yours. Your phone may switch back to your Wi-Fi on its own; this page will keep checking.</p></div>
   </section>
 
   <section id="s-ok" class="step">
     <p class="ok">Connected.</p>
-    <p class="lead">This device is now on your Wi-Fi. You can close this page.</p>
+    <p class="lead">This device is now on your Wi-Fi. Once your phone is back on the same Wi-Fi, open Shoebill and sign in with its username and passphrase.</p>
+    <button onclick="window.location.href='https://birds.shoes'">Open Shoebill</button>
   </section>
 
   <section id="s-retry" class="step">
-    <p class="lead">That didn't work.</p>
-    <div class="card"><p class="hint" style="margin-top:0" id="why">The network may have refused the password. The device is back on <b>shoebill</b>; a new code is on its screen.</p></div>
-    <button id="b-retry">Start again</button>
+    <p class="lead">Not connected yet.</p>
+    <div class="card"><p class="hint" style="margin-top:0" id="why"></p></div>
+    <button id="b-retry">Choose a network</button>
   </section>
 </main>
 <script src="/setup.js"></script>

@@ -6,28 +6,43 @@ since a program reachable from the internet must not reconfigure the network.
 This helper runs as root through sudo, for exactly these operations, and nothing
 else is accepted. Every call is logged with `logger -t shoebill-wifi`.
 
-    wifi.py status                 -> {"mode": "client"|"hotspot", "ssid": ..., "ip": ...}
+    wifi.py status                 -> {"mode": "client"|"hotspot"|"off", "ssid": ..., "ip": ...}
     wifi.py hotspot SSID PASS      -> bring up the setup hotspot (radio = AP only)
-    wifi.py scan                   -> visible networks (hotspot mode only)
+    wifi.py scan                   -> known nearby networks (hotspot mode only)
     wifi.py join SSID              (passphrase on stdin) -> verify-then-trust a new network
-    wifi.py stop                   -> hotspot off, back to client mode
+    wifi.py stop                   -> hotspot off, back to a registered network
 
 `hotspot` and `join` are mutually exclusive on the one radio: while the hotspot
 is up, the device is not scanning or joining anything, by construction.
 
 `join` never strands the device: the new profile is activated and verified
 (association AND an address) before it is trusted; on any failure the hotspot
-comes back. Registered networks are never removed.
+comes back with the same code. Registered networks are never removed.
+
+Hotspot plumbing owned here (so nothing depends on a hand-edited file on the Pi):
+- `/etc/NetworkManager/dnsmasq-shared.d/shoebill-captive.conf` answers every DNS
+  name with `10.99.99.1`. NetworkManager's shared-mode dnsmasq only reads this
+  directory while the hotspot is active, so normal Wi-Fi is unaffected.
+- An isolated nftables table (`inet shoebill-setup`) redirects TCP port 80 on
+  `wlan0` to the portal on `10.99.99.1:8091`, whatever the request's Host header
+  is. Caddy is never touched. The table is removed whenever the hotspot stops.
 """
 
+import fcntl
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
 import time
 
 HOTSPOT_CON = "shoebill-setup"
 HOTSPOT_IP = "10.99.99.1"
+PORTAL_PORT = 8091
+NFT_TABLE = "shoebill-setup"
+DNS_SHARED_CONF = "/etc/NetworkManager/dnsmasq-shared.d/shoebill-captive.conf"
+LOCK_FILE = "/run/shoebill-wifi.lock"
 MANAGED_PREFIX = "shoebill-"
 SSID_MAX = 32
 PASS_MIN, PASS_MAX = 8, 63
@@ -49,13 +64,22 @@ def nm(*args, check=True, timeout=45):
     return r.stdout if check else (r.returncode, (r.stdout + r.stderr).strip())
 
 
+def con_names():
+    out = []
+    for line in nm("connection", "show").splitlines():
+        parts = re.split(r"(?<!\\):", line)
+        if parts and parts[0]:
+            out.append(parts[0].replace("\\:", ":"))
+    return out
+
+
 def wifi_cons():
-    """Active Wi-Fi connections: list of (name, type)."""
+    """Active Wi-Fi connections."""
     out = []
     for line in nm("connection", "show", "--active").splitlines():
         p = line.split(":")
         if len(p) >= 4 and p[2] == "802-11-wireless":
-            out.append(p[0])
+            out.append(p[0].replace("\\:", ":"))
     return out
 
 
@@ -78,32 +102,87 @@ def wlan_ip():
 
 def status():
     if hotspot_up():
-        ssid = None
-        for line in nm("connection", "show", HOTSPOT_CON).splitlines():
-            if line.startswith("802-11-wireless.ssid:"):
-                ssid = line.split(":", 1)[1].strip() or None
-        return {"mode": "hotspot", "ssid": ssid, "ip": wlan_ip()}
+        return {"mode": "hotspot", "ssid": hotspot_ssid(), "ip": wlan_ip()}
     cons = wifi_cons()
     ssid = None
     if cons:
-        s = nm("connection", "show", cons[0])
-        for line in s.splitlines():
+        for line in nm("connection", "show", cons[0]).splitlines():
             if line.startswith("802-11-wireless.ssid:"):
                 ssid = line.split(":", 1)[1].strip() or None
     return {"mode": "client" if cons else "off", "ssid": ssid, "ip": wlan_ip()}
 
 
+# ---- portal plumbing (DNS catch-all and port 80 -> portal) --------------------
+
+def nft_off():
+    nft = shutil.which("nft") or "/usr/sbin/nft"
+    subprocess.run([nft, "delete", "table", "inet", NFT_TABLE], capture_output=True, check=False)
+
+
+def nft_on():
+    nft = shutil.which("nft") or "/usr/sbin/nft"
+    nft_off()
+    rules = (
+        f"table inet {NFT_TABLE} {{\n"
+        f"  chain prerouting {{\n"
+        f"    type nat hook prerouting priority dstnat; policy accept;\n"
+        f'    iifname "wlan0" ip daddr {HOTSPOT_IP} tcp dport 80 redirect to :{PORTAL_PORT}\n'
+        f"  }}\n"
+        f"}}\n"
+    )
+    r = subprocess.run([nft, "-f", "-"], input=rules, text=True, capture_output=True)
+    if r.returncode != 0:
+        raise Fail(f"could not forward hotspot web traffic to the setup page: {(r.stderr or r.stdout).strip()[:160]}")
+
+
+def dns_catchall():
+    os.makedirs(os.path.dirname(DNS_SHARED_CONF), exist_ok=True)
+    want = f"address=/#/{HOTSPOT_IP}\n"
+    try:
+        with open(DNS_SHARED_CONF) as f:
+            if f.read() == want:
+                return
+    except OSError:
+        pass
+    with open(DNS_SHARED_CONF, "w") as f:
+        f.write(want)
+    os.chmod(DNS_SHARED_CONF, 0o644)
+
+
+def bring_hotspot_up():
+    dns_catchall()
+    rc, out = nm("connection", "up", HOTSPOT_CON, check=False, timeout=30)
+    if rc != 0:
+        raise Fail(f"could not start the hotspot: {out[:160]}")
+    for _ in range(20):
+        if wlan_ip() == HOTSPOT_IP:
+            break
+        time.sleep(0.5)
+    if wlan_ip() != HOTSPOT_IP:
+        raise Fail("the hotspot came up without its address")
+    nft_on()
+
+
+# ---- hotspot lifecycle --------------------------------------------------------
+
 def ensure_profile(ssid, psk):
-    """The hotspot's profile, built fresh every time. A profile left behind by
-    an earlier run (or made by hand) can carry a stale or different key, and
-    the access point will advertise but refuse everyone."""
-    if HOTSPOT_CON in [l.split(":")[0] for l in nm("connection", "show").splitlines() if l]:
+    """The hotspot's profile, built fresh every time, and never modified while
+    the AP is live (modifying or bouncing a live profile on this firmware can
+    leave it advertising while ignoring clients).
+
+    `proto=rsn` and `pmf=disable` together are what give plain WPA2-PSK here:
+    - without proto=rsn NM maps bare wpa-psk to key_mgmt NONE (WPA1/open);
+    - with default PMF, NM adds SAE (WPA3) and PMF to key_mgmt, and clients on
+      this brcmfmac AP time out associating.
+    With pmf=disable NM sends 'WPA-PSK WPA-PSK-SHA256' and ieee80211w=0.
+    """
+    if HOTSPOT_CON in con_names():
         nm("connection", "delete", HOTSPOT_CON, check=False)
     nm("connection", "add", "type", "wifi", "ifname", "wlan0", "con-name", HOTSPOT_CON,
        "wifi.ssid", ssid, "wifi.mode", "ap", "wifi.band", "bg", "wifi.channel", "6",
        "802-11-wireless-security.key-mgmt", "wpa-psk", "802-11-wireless-security.psk", psk,
        "802-11-wireless-security.proto", "rsn", "802-11-wireless-security.pairwise", "ccmp",
-       "802-11-wireless-security.group", "ccmp",
+       "802-11-wireless-security.group", "ccmp", "802-11-wireless-security.pmf", "disable",
        "ipv4.method", "shared", "ipv4.addresses", f"{HOTSPOT_IP}/24",
        "connection.autoconnect", "no")
     log(f"created hotspot profile '{ssid}'")
@@ -114,85 +193,95 @@ def hotspot(ssid, psk):
         raise Fail("that hotspot name will not work")
     if not (PASS_MIN <= len(psk) <= PASS_MAX):
         raise Fail("a hotspot password has 8 to 63 characters")
-    ensure_profile(ssid, psk)
-    # One radio: a client connection and the hotspot cannot coexist.
+    nft_off()
     for c in wifi_cons():
-        if c != HOTSPOT_CON:
-            nm("connection", "down", c, check=False)
-    rc, out = nm("connection", "up", HOTSPOT_CON, check=False, timeout=30)
-    if rc != 0:
-        raise Fail(f"could not start the hotspot: {out[:160]}")
-    # Give dnsmasq-in-NM a moment, then confirm the address is live.
-    for _ in range(20):
-        if wlan_ip() == HOTSPOT_IP:
-            break
-        time.sleep(0.5)
+        nm("connection", "down", c, check=False)
+    # One settle after the client disconnects, then one clean AP bring-up.
+    time.sleep(1.5)
+    ensure_profile(ssid, psk)
+    bring_hotspot_up()
     log(f"hotspot '{ssid}' up at {HOTSPOT_IP}")
     return {"ok": True, "ip": HOTSPOT_IP}
 
 
+def client_connected():
+    """True when wlan0 is on a Wi-Fi CLIENT connection with a non-hotspot IP."""
+    ip = wlan_ip()
+    if not ip or ip == HOTSPOT_IP or not wifi_cons():
+        return False
+    st = status()
+    return st.get("mode") == "client" and st.get("ip") == ip
+
+
 def registered_clients():
-    """Registered client networks, highest NetworkManager priority first.
-    The hotspot profile is never among them."""
+    """Registered Wi-Fi client networks, highest priority first. AP-mode
+    profiles (any of them, never assumed to be named one way) are excluded."""
     out = []
-    for line in nm("connection", "show").splitlines():
-        name = line.split(":")[0]
-        if not name or name == HOTSPOT_CON or name == "lo":
+    for name in con_names():
+        if name == HOTSPOT_CON or name == "lo":
             continue
-        if ":802-11-wireless:" not in nm("connection", "show", "--active") and \
-           "802-11-wireless" not in nm("connection", "show", name):
+        show = nm("connection", "show", name).splitlines()
+        fields = {}
+        for l in show:
+            if l.startswith(("connection.type:", "802-11-wireless.mode:", "connection.autoconnect-priority:")):
+                k, v = l.split(":", 1)
+                fields[k] = v.strip()
+        if fields.get("connection.type") != "802-11-wireless":
+            continue
+        if fields.get("802-11-wireless.mode", "infrastructure") == "ap":
             continue
         try:
-            pri = int(nm("connection", "show", name).split("connection.autoconnect-priority:")[1].splitlines()[0].strip() or 0)
-        except Exception:
+            pri = int(fields.get("connection.autoconnect-priority") or 0)
+        except ValueError:
             pri = 0
         out.append((pri, name))
-    return [n for _, n in sorted(out, reverse=True)]
+    out.sort(key=lambda t: -t[0])
+    return [n for _, n in out]
 
 
 def stop():
-    """Hotspot off, then back to a registered network — tried in the order
-    NetworkManager itself prefers them, stopping at the first one that gets an
-    address. Never parks the device on a network that is not there."""
-    if hotspot_up():
-        nm("connection", "down", HOTSPOT_CON, check=False)
-        time.sleep(2)
-    tried = []
-    for con in registered_clients():
-        if wifi_cons():
+    """Hotspot off, back to a registered client network.
+
+    A manual `connection down` blocks NM autoconnect on the connection that was
+    downed, so `stop` explicitly brings up the best registered client profile.
+    It never races itself (flock above) and never touches AP-mode profiles."""
+    nft_off()
+    for c in wifi_cons():
+        nm("connection", "down", c, check=False)
+    for _ in range(12):
+        if not wifi_cons():
             break
-        nm("connection", "up", con, check=False, timeout=90)
-        for _ in range(25):
-            ip = wlan_ip()
-            if ip and ip != HOTSPOT_IP:
-                break
-            time.sleep(1)
-        ip = wlan_ip()
-        if ip and ip != HOTSPOT_IP:
-            ssid = status().get("ssid")
-            log(f"hotspot stopped; on {ssid!r} at {ip}")
-            return {"ok": True, "ip": ip, "ssid": ssid}
-        tried.append(con)
-        nm("connection", "down", con, check=False)
-    log(f"hotspot stopped; none of the registered networks in reach (tried {tried})")
+        time.sleep(0.5)
+    for con in registered_clients():
+        rc, _ = nm("connection", "up", con, check=False, timeout=40)
+        if rc == 0:
+            for _ in range(8):
+                if client_connected():
+                    st = status()
+                    log(f"hotspot stopped; on {st.get('ssid')!r} at {st.get('ip')}")
+                    return {"ok": True, "ip": st.get("ip"), "ssid": st.get("ssid")}
+                time.sleep(1)
+    log("hotspot stopped; none of the registered networks in reach")
     return {"ok": False, "ip": None, "error": "no registered network in reach"}
 
 
 def scan():
+    """Networks NetworkManager already knows. Deliberately does NOT request a
+    firmware rescan: `brcmfmac` in AP mode cannot scan, and forcing one stalls
+    and times out in the firmware (brcmf_escan_timeout). `--rescan no` returns
+    in milliseconds and never touches the radio."""
     if not hotspot_up():
         raise Fail("scan is only available in hotspot mode")
-    nm("device", "wifi", "rescan", check=False, timeout=20)
-    time.sleep(3)
-    # --terse: one "ssid:signal:security" per line, no header, escaped colons as "\:".
-    out = nm("--fields", "SSID,SIGNAL,SECURITY", "device", "wifi", "list")
+    out = nm("--fields", "SSID,SIGNAL,SECURITY", "device", "wifi", "list", "ifname", "wlan0", "--rescan", "no")
+    own = hotspot_ssid()
     seen = {}
     for line in out.splitlines():
         parts = [x.replace("\\:", ":") for x in re.split(r"(?<!\\):", line)]
-        if len(parts) < 3 or not parts[0]:
-            continue  # a hidden network (empty ssid) cannot be chosen by name
+        if len(parts) < 3 or not parts[0] or not parts[1].isdigit():
+            continue  # hidden networks (empty ssid) cannot be chosen by name
         ssid, sig, sec = parts[0], int(parts[1]), ":".join(parts[2:])
-        if ssid == hotspot_ssid():
-            continue  # the device's own hotspot: the phone is already on it
+        if ssid == own:
+            continue  # the phone is already on our own hotspot
         if ssid not in seen or seen[ssid][0] < sig:
             seen[ssid] = (sig, sec, "--" not in sec)
     nets = [{"ssid": s, "signal": v[0], "security": v[1], "protected": v[2]} for s, v in seen.items()]
@@ -200,33 +289,45 @@ def scan():
 
 
 def join(ssid, psk):
-    """Verify-then-trust. On any failure the hotspot comes back."""
+    """Verify-then-trust. On any failure the hotspot comes back with the same code."""
     if not ssid or len(ssid.encode()) > SSID_MAX or re.search(r"[\n\r:]", ssid):
         raise Fail("that network name will not work")
     if psk and not (PASS_MIN <= len(psk) <= PASS_MAX):
         raise Fail("a Wi-Fi password has 8 to 63 characters")
+    nft_off()
     name = MANAGED_PREFIX + re.sub(r"[^A-Za-z0-9_-]", "_", ssid)[:40]
-    ids = [l.split(":")[0] for l in nm("connection", "show").splitlines() if l]
-    if name in ids:
+    if name in con_names():
         nm("connection", "delete", name)
     args = ["connection", "add", "type", "wifi", "ifname", "wlan0", "con-name", name,
             "wifi.ssid", ssid, "connection.autoconnect", "yes", "connection.autoconnect-priority", "10"]
     if psk:
         args += ["wifi-sec.key-mgmt", "wpa-psk", "wifi-sec.psk", psk]
     nm(*args)
-    if hotspot_up():
-        nm("connection", "down", HOTSPOT_CON, check=False)
+
+    for c in wifi_cons():
+        nm("connection", "down", c, check=False)
+    time.sleep(1.5)
     rc, out = nm("connection", "up", name, check=False, timeout=60)
-    verified = rc == 0 and wlan_ip() and wlan_ip() != HOTSPOT_IP
-    if not verified:
-        log(f"join {ssid!r} failed: {out[:120]}")
-        nm("connection", "down", name, check=False)
-        nm("connection", "delete", name, check=False)
-        # Bring the hotspot back so the admin can retry; a fresh code is issued by the caller.
-        nm("connection", "up", HOTSPOT_CON, check=False, timeout=30)
-        raise Fail("could not join that network with that password")
-    log(f"joined {ssid!r} at {wlan_ip()}")
-    return {"ok": True, "ip": wlan_ip()}
+    ip = wlan_ip() if rc == 0 else None
+    for _ in range(6):
+        if ip and ip != HOTSPOT_IP:
+            break
+        time.sleep(1)
+        ip = wlan_ip()
+
+    if rc == 0 and ip and ip != HOTSPOT_IP:
+        log(f"joined {ssid!r} at {ip}")
+        return {"ok": True, "ip": ip}
+
+    log(f"join {ssid!r} failed: {out[:120]}")
+    nm("connection", "down", name, check=False)
+    nm("connection", "delete", name, check=False)
+    try:
+        bring_hotspot_up()
+    except Exception as e:
+        log(f"join failed and hotspot did not return: {e}")
+        raise Fail(f"could not join that network, and the hotspot could not be restarted: {e}")
+    raise Fail("could not join that network with that password")
 
 
 def main():
@@ -236,20 +337,30 @@ def main():
     op = sys.argv[1]
     try:
         if op == "status":
-            out = status()
-        elif op == "scan":
-            out = scan()
-        elif op == "hotspot":
-            if len(sys.argv) != 4:
-                raise Fail("usage: wifi.py hotspot SSID PASSWORD")
-            out = hotspot(sys.argv[2], sys.argv[3])
-        elif op == "join":
-            if len(sys.argv) != 3:
-                raise Fail("usage: wifi.py join SSID  (password on stdin)")
-            out = join(sys.argv[2], sys.stdin.readline().rstrip("\n"))
-        elif op == "stop":
-            out = stop()
-        print(json.dumps(out))
+            print(json.dumps(status()))
+            return
+        if op == "scan":
+            print(json.dumps(scan()))
+            return
+        # Serialize every operation that touches the radio, even if two
+        # processes call this helper at once: never run two NM transitions.
+        lock_fd = open(LOCK_FILE, "w")
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            if op == "hotspot":
+                if len(sys.argv) != 4:
+                    raise Fail("usage: wifi.py hotspot SSID PASSWORD")
+                out = hotspot(sys.argv[2], sys.argv[3])
+            elif op == "join":
+                if len(sys.argv) != 3:
+                    raise Fail("usage: wifi.py join SSID  (password on stdin)")
+                out = join(sys.argv[2], sys.stdin.readline().rstrip("\n"))
+            elif op == "stop":
+                out = stop()
+            print(json.dumps(out))
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            lock_fd.close()
     except Fail as e:
         log(f"{op}: {e}")
         print(json.dumps({"error": str(e)}), file=sys.stderr)
