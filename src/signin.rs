@@ -178,17 +178,20 @@ pub fn verify(stored: &str, password: &str) -> bool {
     constant_eq(&out, &hash)
 }
 
-/// 32 random bytes, URL-safe, as the session token.
-fn random_token() -> String {
-    let mut bytes = [0u8; 32];
+/// `n` random bytes from the OS, with a time-and-pid fallback.
+pub(crate) fn random_bytes(n: usize) -> Vec<u8> {
+    let mut bytes = vec![0u8; n];
     let ok = std::fs::File::open("/dev/urandom").and_then(|mut f| std::io::Read::read_exact(&mut f, &mut bytes)).is_ok();
     if !ok {
-        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        bytes[..16].copy_from_slice(&n.to_le_bytes());
-        bytes[16..20].copy_from_slice(&std::process::id().to_le_bytes());
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0).to_le_bytes();
+        for (i, b) in bytes.iter_mut().enumerate() { *b = t[i % t.len()] ^ (std::process::id() as u8).wrapping_add(i as u8); }
     }
-    // SHA-256 of the seed, then hex: no base64 padding to encode in a cookie.
-    hex(digest::digest(&digest::SHA256, &bytes).as_ref())
+    bytes
+}
+
+/// 32 random bytes, hex-encoded: the session token.
+fn random_token() -> String {
+    hex(digest::digest(&digest::SHA256, &random_bytes(32)).as_ref())
 }
 
 fn constant_eq(a: &[u8], b: &[u8]) -> bool {

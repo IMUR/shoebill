@@ -36,6 +36,8 @@ pub struct App {
     pub last_hearing: Mutex<Option<String>>,
     /// Who may use this device, and the live sessions (see `signin.rs`).
     pub signin: crate::signin::Signin,
+    /// Wi-Fi setup over the device's hotspot (see `setup.rs`).
+    pub setup: crate::setup::Setup,
     /// True once the HTTPS listener is up.
     pub https: std::sync::atomic::AtomicBool,
     pub started: Instant,
@@ -157,6 +159,7 @@ impl App {
             refresh_species: Notify::new(),
             last_hearing: Mutex::new(None),
             signin,
+            setup: crate::setup::Setup::new(),
             https: std::sync::atomic::AtomicBool::new(false),
             started: Instant::now(),
             ffmpeg,

@@ -4,10 +4,25 @@
 // hand) and ./types.ts (hand-written, for the calls that are not typed on the
 // server yet).
 
+/** The device wants a sign-in first. The shared store shows the sign-in page. */
+export class SignInRequired extends Error {
+  constructor() {
+    super('Sign in to continue');
+  }
+}
+
+/** Seconds to wait before trying the sign-in again; thrown by `signin`. */
+export class SignInWait extends Error {
+  constructor(public readonly seconds: number) {
+    super(`Too many tries. Wait ${seconds} s.`);
+  }
+}
+
 async function call<T>(path: string, options: RequestInit = {}): Promise<T> {
   const res = await fetch(path, { headers: { 'content-type': 'application/json' }, ...options });
+  if (res.status === 401) throw new SignInRequired();
   if (!res.ok) {
-    let message = res.status === 401 ? 'Login required' : `Request failed (${res.status})`;
+    let message = `Request failed (${res.status})`;
     try {
       message = (await res.json()).error || message;
     } catch {
@@ -16,6 +31,46 @@ async function call<T>(path: string, options: RequestInit = {}): Promise<T> {
     throw new Error(message);
   }
   return res.json() as Promise<T>;
+}
+
+export interface Session {
+  /** True when the device has no passphrase: anyone may use it. */
+  open: boolean;
+  /** The owner's name once signed in. */
+  user: string | null;
+}
+
+/** Who this browser is to the device, or null when it is not signed in. */
+export async function session(): Promise<Session | null> {
+  const res = await fetch('/api/session');
+  if (res.status === 401) return null;
+  if (!res.ok) throw new Error(`Request failed (${res.status})`);
+  return res.json();
+}
+
+/** Exchange the name and passphrase for a session. The cookie is set by the device. */
+export async function signin(user: string, password: string): Promise<void> {
+  const res = await fetch('/api/signin', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ user, password }) });
+  if (res.status === 429) throw new SignInWait(Number(res.headers.get('retry-after') || 1));
+  if (!res.ok) throw new Error('Name or passphrase is wrong');
+}
+
+export async function signout(): Promise<void> {
+  await fetch('/api/signout', { method: 'POST' });
+}
+
+/** Change the owner's name and, when `password` is not empty, the passphrase. */
+export async function changeCredentials(user: string, current: string, password: string): Promise<void> {
+  const res = await fetch('/api/credentials', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ user, current, password }) });
+  if (!res.ok) {
+    let message = 'Could not save';
+    try {
+      message = (await res.json()).error || message;
+    } catch {
+      /* not JSON */
+    }
+    throw new Error(message);
+  }
 }
 
 export const get = <T = any>(path: string) => call<T>(path);

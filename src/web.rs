@@ -58,6 +58,7 @@ pub fn router(app: Arc<App>) -> Router {
     // Sign-in, sign-out and the session check stand outside the login, so a
     // browser that is not signed in can reach them.
     let public = Router::new()
+        .route("/api/setup/done", get(crate::setup::done_api))
         .route("/api/signin", post(signin))
         .route("/api/signout", post(signout))
         .route("/api/session", get(session));
@@ -86,6 +87,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/detections/{id}", get(screens::detection).delete(delete_detection))
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/credentials", put(credentials))
+        .route("/api/setup/start", post(crate::setup::start_api))
+        .route("/api/setup", get(crate::setup::status_api))
+        .route("/api/setup/stop", post(crate::setup::stop_api))
         .route("/api/location/preview", get(location_preview))
         .route("/api/activity", get(activity))
         .route("/api/system", get(system))
@@ -123,6 +127,12 @@ fn bearer_from(app: &App, headers: &header::HeaderMap) -> Option<Bearer> {
         .and_then(|b| String::from_utf8(b).ok())?;
     let (user, password) = creds.split_once(':')?;
     app.signin.check(user, password).then_some(Bearer::Basic)
+}
+
+/// True when the request carries nothing that proves it is the owner: no live
+/// session and not the owner's own credentials. The gate for owner actions.
+pub(crate) fn require_headers(app: &App, headers: &header::HeaderMap) -> bool {
+    bearer_from(app, headers).is_none()
 }
 
 enum Bearer {

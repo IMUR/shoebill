@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Set up Wi-Fi · __SITE__</title>
+<style>
+  :root { --bg:#101518; --card:#182026; --line:#222c33; --edge:#3a4650; --text:#e9eef0; --soft:#c4cfd4; --muted:#9aa8b82; --amber:#f0b44c; --amber-bg:#2a2316; --red:#e8665a; --teal:#6cc3bf;
+    --sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif; color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:16px/1.45 var(--sans); -webkit-font-smoothing:antialiased; }
+  main { max-width:420px; margin:0 auto; padding:28px 20px 48px; }
+  .brand { color:var(--muted); font-size:12px; letter-spacing:.08em; text-transform:uppercase; text-align:center; }
+  h1 { font-size:26px; font-weight:600; margin:8px 0 6px; text-align:center; }
+  .lead { color:var(--muted); text-align:center; margin:0 0 22px; }
+  .card { background:var(--card); border-radius:18px; padding:18px 16px; }
+  label { display:block; color:var(--soft); font-size:14px; margin-bottom:6px; }
+  input { width:100%; min-height:50px; border-radius:12px; border:1px solid var(--edge); background:#0d1215; color:var(--text); padding:0 14px; font-size:20px; letter-spacing:.12em; text-align:center; }
+  input[type=password] { letter-spacing:0; text-align:left; font-size:17px; }
+  input:focus { outline:2px solid var(--amber); outline-offset:1px; }
+  button { width:100%; min-height:50px; margin-top:14px; border:0; border-radius:12px; background:var(--amber); color:#101518; font:600 17px var(--sans); }
+  button:disabled { opacity:.45; }
+  .error { color:var(--red); font-size:14px; margin:10px 0 0; text-align:center; }
+  .nets { list-style:none; margin:0; padding:0; }
+  .nets li { border-top:1px solid var(--line); }
+  .nets li:first-child { border-top:0; }
+  .nets button { background:transparent; color:var(--text); margin:0; min-height:54px; display:flex; align-items:center; justify-content:space-between; padding:0 6px; font-weight:500; text-align:left; }
+  .nets button:hover { background:#1b242b; }
+  .nets .sig { color:var(--muted); font-size:13px; min-width:44px; text-align:right; }
+  .nets .open { color:var(--muted); font-size:12px; margin-left:8px; }
+  .hint { color:var(--muted); font-size:13px; text-align:center; margin-top:14px; }
+  .code-hint { font-variant-numeric: tabular-nums; }
+  .ok { color:var(--teal); text-align:center; font-weight:600; margin-top:18px; }
+  .step { display:none; } .step.on { display:block; }
+</style>
+</head>
+<body>
+<main>
+  <div class="brand">__SITE__</div>
+  <h1>Set up Wi-Fi</h1>
+
+  <section id="s-code" class="step on">
+    <p class="lead">Enter the eight-digit code shown on the device's screen.</p>
+    <div class="card">
+      <label for="code">Code</label>
+      <input id="code" class="code-hint" inputmode="numeric" autocomplete="one-time-code" placeholder="0000 0000" maxlength="8">
+      <button id="b-code">Continue</button>
+      <p class="error" id="e-code" hidden></p>
+    </div>
+    <p class="hint">The code is only on the device, so only someone next to it can finish this.</p>
+  </section>
+
+  <section id="s-net" class="step">
+    <p class="lead">Pick the Wi-Fi network this device should join.</p>
+    <div class="card">
+      <ul class="nets" id="nets"></ul>
+      <button id="b-rescan" style="background:transparent;color:var(--soft);font-weight:500">Scan again</button>
+    </div>
+    <p class="hint">Don't see it? It may be on 5 GHz, which this device cannot see.</p>
+  </section>
+
+  <section id="s-pass" class="step">
+    <p class="lead">Enter the password for <b id="ssid"></b>.</p>
+    <div class="card">
+      <label for="pass">Wi-Fi password</label>
+      <input id="pass" type="password" autocomplete="off">
+      <button id="b-join">Join</button>
+      <p class="error" id="e-pass" hidden></p>
+    </div>
+    <p class="hint"><a href="#" id="back" style="color:var(--muted)">Choose a different network</a></p>
+  </section>
+
+  <section id="s-wait" class="step">
+    <p class="lead">Connecting…</p>
+    <div class="card"><p class="hint" style="margin-top:0">This device will leave the <b>shoebill</b> network to join yours. This page will confirm when it has — it may take a minute.</p></div>
+  </section>
+
+  <section id="s-ok" class="step">
+    <p class="ok">Connected.</p>
+    <p class="lead">This device is now on your Wi-Fi. You can close this page.</p>
+  </section>
+
+  <section id="s-retry" class="step">
+    <p class="lead">That didn't work.</p>
+    <div class="card"><p class="hint" style="margin-top:0" id="why">The network may have refused the password. The device is back on <b>shoebill</b>; a new code is on its screen.</p></div>
+    <button id="b-retry">Start again</button>
+  </section>
+</main>
+<script src="/setup.js"></script>
+</body>
+</html>

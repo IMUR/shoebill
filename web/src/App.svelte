@@ -15,6 +15,7 @@
   import Device from './views/settings/Device.svelte';
   import LocalBirds from './views/settings/LocalBirds.svelte';
   import Settings from './views/settings/Settings.svelte';
+  import Signin from './views/Signin.svelte';
   import Species from './views/species/Species.svelte';
   import Stats from './views/stats/Stats.svelte';
   import Timeline from './views/timeline/Timeline.svelte';
@@ -127,6 +128,10 @@
   <div class="state"><span class="dot" style:background={app.statusColor}></span><span class="status-text">{statusLine}</span></div>
 {/snippet}
 
+{#if app.signedOut}
+  <!-- Not signed in: nothing of the shell is shown, so nothing else can be reached. -->
+  <Signin />
+{:else}
 <div class="shell">
   <aside class="side">
     {@render state()}
@@ -201,6 +206,7 @@
     </div>
   {/if}
 </div>
+{/if}
 
 <style>
   .shell { height: 100%; display: flex; flex-direction: column; position: relative; }

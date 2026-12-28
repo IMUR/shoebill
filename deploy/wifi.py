@@ -63,6 +63,13 @@ def hotspot_up():
     return HOTSPOT_CON in wifi_cons()
 
 
+def hotspot_ssid():
+    for line in nm("connection", "show", HOTSPOT_CON).splitlines():
+        if line.startswith("802-11-wireless.ssid:"):
+            return line.split(":", 1)[1].strip()
+    return None
+
+
 def wlan_ip():
     r = subprocess.run(["ip", "-4", "-br", "addr", "show", "wlan0"], capture_output=True, text=True)
     m = re.search(r"(\d+\.\d+\.\d+\.\d+)", r.stdout)
@@ -152,13 +159,16 @@ def scan():
         raise Fail("scan is only available in hotspot mode")
     nm("device", "wifi", "rescan", check=False, timeout=20)
     time.sleep(3)
+    # --terse: one "ssid:signal:security" per line, no header, escaped colons as "\:".
     out = nm("--fields", "SSID,SIGNAL,SECURITY", "device", "wifi", "list")
     seen = {}
-    for line in out.splitlines()[1:]:
-        p = line.split()
-        if len(p) < 3 or not p[0]:
-            continue
-        ssid, sig, sec = p[0], int(p[1]), " ".join(p[2:])
+    for line in out.splitlines():
+        parts = [x.replace("\\:", ":") for x in re.split(r"(?<!\\):", line)]
+        if len(parts) < 3 or not parts[0]:
+            continue  # a hidden network (empty ssid) cannot be chosen by name
+        ssid, sig, sec = parts[0], int(parts[1]), ":".join(parts[2:])
+        if ssid == hotspot_ssid():
+            continue  # the device's own hotspot: the phone is already on it
         if ssid not in seen or seen[ssid][0] < sig:
             seen[ssid] = (sig, sec, "--" not in sec)
     nets = [{"ssid": s, "signal": v[0], "security": v[1], "protected": v[2]} for s, v in seen.items()]

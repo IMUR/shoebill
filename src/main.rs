@@ -11,6 +11,7 @@ mod import;
 mod names;
 mod notify;
 mod photos;
+mod setup;
 mod signin;
 mod pipeline;
 mod rules;

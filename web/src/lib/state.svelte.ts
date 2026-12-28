@@ -8,7 +8,7 @@
 // back to what their own list said. Change a favorite on a bird card and the
 // star in the species list follows, with no reload and no wiring between them.
 
-import { del, errorText, get, on, post, put } from './api';
+import { del, errorText, get, on, post, put, SignInRequired, session, signin as requestSignin, signout as requestSignout } from './api';
 import type { BirdChange } from './api/BirdChange';
 import type { BirdState } from './api/BirdState';
 import type { Detection } from './api/Detection';
@@ -31,6 +31,10 @@ class App {
   toast = $state<Toast | null>(null);
   /** The newest known choices for each bird touched since the page opened. */
   choices = $state<Record<string, Partial<BirdState>>>({});
+  /** True once the device has said this browser must sign in. The whole shell gives way to the sign-in page. */
+  signedOut = $state(false);
+  /** The owner's name once signed in; null before that or on a device with no passphrase. */
+  user = $state<string | null>(null);
 
   /** The device's own date; fall back to the browser's until status arrives. */
   today = $derived(this.status?.today ?? new Date().toLocaleDateString('en-CA'));
@@ -76,13 +80,61 @@ export async function refreshStatus() {
     app.offline = '';
     document.title = app.status.site;
   } catch (e) {
+    // A 401 is not "offline": the device is there, and wants a sign-in.
+    if (e instanceof SignInRequired) app.signedOut = true;
+    else if (!app.signedOut) app.offline = errorText(e);
+  }
+}
+
+/** Ask the device who this browser is, before anything else loads. */
+export async function checkSession() {
+  try {
+    const who = await session();
+    if (who) {
+      app.signedOut = false;
+      app.user = who.open ? null : who.user;
+    } else {
+      app.signedOut = true;
+    }
+  } catch (e) {
     app.offline = errorText(e);
   }
 }
 
+/** Sign in. On success the page starts over as a signed-in browser would. */
+export async function signIn(user: string, password: string): Promise<string | null> {
+  try {
+    await requestSignin(user, password);
+    app.signedOut = false;
+    app.user = user.trim();
+    app.offline = '';
+    await startFresh();
+    return null;
+  } catch (e) {
+    return errorText(e);
+  }
+}
+
+/** Sign this browser out. The sign-in page comes back. */
+export async function signOut() {
+  try {
+    await requestSignout();
+  } catch {
+    /* the cookie is cleared server-side either way */
+  }
+  app.user = null;
+  app.signedOut = true;
+}
+
+/** Load what a fresh page loads: the session, then the status. */
+async function startFresh() {
+  await checkSession();
+  await refreshStatus();
+}
+
 /** Call once at start-up. Returns a function that undoes it. */
 export function startApp(): () => void {
-  refreshStatus();
+  startFresh();
   const timer = setInterval(() => !document.hidden && refreshStatus(), 5000);
   const offs = [
     on('settings', refreshStatus),

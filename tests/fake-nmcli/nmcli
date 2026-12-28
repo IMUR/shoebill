@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# A stand-in for nmcli that records every call and answers from a script.
+# Behaviour is driven by $FAKE_STATE (a directory):
+#   connections        one "id:type:device" line per connection
+#   active             one "id:type:device" line per active connection
+#   fail_up=<id>       "connection up <id>" fails (wrong passphrase)
+#   never_connect=1    "device show wlan0" never reports connected (no DHCP)
+#   wifi_list          lines of "SSID SIGNAL SECURITY"
+state="$FAKE_STATE"; log="$state/log"
+printf '%s\n' "$*" >> "$log"
+# drop the global flags wifi.py always passes, so the patterns below start at the verb
+while [ "$1" = "--terse" ] || [ "$1" = "--colors" ] || [ "$1" = "no" ]; do shift; done
+case "$*" in
+  "connection show --active") [ -f "$state/active" ] && cat "$state/active"; exit 0 ;;
+  "connection show "*)
+    # one profile, in the non-terse layout: "key: value" lines
+    id="$3"; grep "^$id:" "$state/connections" | head -1 | cut -d: -f1 | sed 's/^/802-11-wireless.ssid: /'; exit 0 ;;
+  "connection show") cat "$state/connections"; exit 0 ;;
+  "connection add "*)
+    # con-name is the value after "con-name"
+    name=""; prev=""
+    for a in "$@"; do [ "$prev" = "con-name" ] && name="$a"; prev="$a"; done
+    echo "$name:wifi:wlan0" >> "$state/connections"; exit 0 ;;
+  "connection delete "*)
+    id="$3"; grep -v "^$id:" "$state/connections" > "$state/c2"; mv "$state/c2" "$state/connections"; exit 0 ;;
+  "connection down "*)
+    id="$3"; grep -v "^$id:" "$state/active" > "$state/a2"; mv "$state/a2" "$state/active"; exit 0 ;;
+  "connection up "*)
+    id="$3"
+    if [ -f "$state/fail_up" ] && grep -qx "$id" "$state/fail_up"; then echo "Error: Connection activation failed: (7) Secrets were required, but not provided" >&2; exit 10; fi
+    echo "$id:wifi:wlan0" >> "$state/active"; exit 0 ;;
+  "device wifi rescan") exit 0 ;;
+  "--fields SSID,SIGNAL,SECURITY device wifi list")
+    echo "SSID  SIGNAL  SECURITY"; [ -f "$state/wifi_list" ] && cat "$state/wifi_list"; exit 0 ;;
+  "device show wlan0")
+    if grep -q "wlan0" "$state/active" 2>/dev/null && [ ! -f "$state/never_connect" ] && ! grep -q "^$FAKE_HOTSPOT:" "$state/active"; then echo "GENERAL.STATE:100 (connected)"; else echo "GENERAL.STATE:30 (disconnected)"; fi; exit 0 ;;
+  *) echo "unhandled: $*" >&2; exit 99 ;;
+esac
