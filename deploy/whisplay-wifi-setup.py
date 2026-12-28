@@ -12,6 +12,7 @@ daemon: a long press leaves this app, which also ends setup (see on_exit).
 """
 import sys
 import time
+import socket
 import urllib.request
 import urllib.error
 import json
@@ -31,6 +32,37 @@ AMBER = (240, 180, 76)   # --amber
 RED = (232, 102, 90)     # --red
 TEAL = (108, 195, 191)   # --teal
 FONT_DIR = os.path.expanduser("~/Whisplay/daemon/fonts")
+
+
+def daemon_call(socket_path, cmd, payload=None, listen=2.0):
+    """One request to the Whisplay daemon, which owns the screen and the button."""
+    s = socket.socket(socket.AF_UNIX); s.settimeout(listen); s.connect(socket_path)
+    s.sendall((json.dumps({"version": 1, "cmd": cmd, "payload": payload or {}}) + "\n").encode())
+    out = b""
+    try:
+        while True:
+            d = s.recv(8192)
+            if not d:
+                break
+            out += d
+            if b"\n" in out:
+                break
+    except socket.timeout:
+        pass
+    s.close()
+    try:
+        return json.loads(out.decode().splitlines()[0])
+    except Exception:
+        return {}
+
+
+def ask_foreground_to_leave(socket_path):
+    """The daemon's own mechanism: ask whichever app holds the screen to exit.
+    A foreground app that ignores the request keeps the screen, and we say so."""
+    who = daemon_call(socket_path, "health.ping").get("payload", {}).get("foreground_app_id")
+    if who and who != APP_ID:
+        print(f"the screen is held by {who}; asking it to leave")
+        daemon_call(socket_path, "app.exit.request", {"app_id": who}, 3.0)
 
 
 def server(path, method="GET", body=None):
@@ -80,12 +112,19 @@ def main():
                                 launch_command="python3 " + os.path.abspath(__file__),
                                 launch_cwd=os.path.dirname(os.path.abspath(__file__)), exit_gesture="long_press")
     proxy.register()
+    # Another app may still hold the screen (the Hardware Test is the usual one).
+    # Ask it to leave, then keep trying: giving up here used to leave the admin
+    # joining a hotspot that never came up.
     try:
-        proxy.acquire_foreground(timeout_sec=5.0)
+        proxy.acquire_foreground(timeout_sec=3.0)
     except Exception as e:
-        print(f"could not get the screen: {e}")
-        return 1
-    got_screen = True
+        print(f"screen busy ({e}); asking the foreground app to leave")
+        ask_foreground_to_leave(proxy.socket_path)
+        try:
+            proxy.acquire_foreground(timeout_sec=12.0)
+        except Exception as e2:
+            print(f"could not get the screen: {e2}")
+            return 1
     proxy.start_event_listener()
 
     state = {"exit": False}
@@ -111,8 +150,8 @@ def main():
                 time.sleep(0.2)
             return 1
 
-        # The password is the code: 8 digits in two groups, as big as fits.
-        grouped = code[:4] + " " + code[4:]
+        # The password is the code, typed exactly as shown: no spaces, no grouping.
+        grouped = code
         while not state["exit"]:
             try:
                 s = server("/api/setup")

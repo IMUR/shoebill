@@ -94,28 +94,19 @@ def status():
 
 
 def ensure_profile(ssid, psk):
-    ids = [l.split(":")[0] for l in nm("connection", "show").splitlines() if l]
-    if HOTSPOT_CON not in ids:
-        nm("connection", "add", "type", "wifi", "ifname", "wlan0", "con-name", HOTSPOT_CON,
-           "wifi.ssid", ssid, "wifi.mode", "ap", "wifi.band", "bg", "wifi.channel", "6",
-           # WPA2 only: with just "wpa-psk" the brcmfmac driver offers WPA1, which
-           # iOS refuses with "failed to join". proto=wpa2 + a CCMP group fix that.
-           "802-11-wireless-security.key-mgmt", "wpa-psk", "802-11-wireless-security.psk", psk,
-           "802-11-wireless-security.proto", "rsn", "802-11-wireless-security.pairwise", "ccmp",
-           "802-11-wireless-security.group", "ccmp",
-           # WPA2 only, never WPA3: iOS prefers SAE when an AP advertises WPA3,
-           # and the brcmfmac firmware cannot do SAE in AP mode, so the phone
-           # gives up with no handshake and no log ("failed to join").
-           "802-11-wireless-security.key-mgmt", "wpa-psk", "802-11-wireless-security.wps-method", "0",
-           "ipv4.method", "shared", "ipv4.addresses", f"{HOTSPOT_IP}/24",
-           "connection.autoconnect", "no")
-        log(f"created hotspot profile '{ssid}'")
-    else:
-        nm("connection", "modify", HOTSPOT_CON, "wifi.ssid", ssid, "802-11-wireless-security.psk", psk,
-           "802-11-wireless-security.proto", "rsn", "802-11-wireless-security.pairwise", "ccmp",
-           "802-11-wireless-security.group", "ccmp",
-           # Clear any WPA3/SAE settings an older profile carried (see above).
-           "802-11-wireless-security.key-mgmt", "wpa-psk", "802-11-wireless-security.wps-method", "0")
+    """The hotspot's profile, built fresh every time. A profile left behind by
+    an earlier run (or made by hand) can carry a stale or different key, and
+    the access point will advertise but refuse everyone."""
+    if HOTSPOT_CON in [l.split(":")[0] for l in nm("connection", "show").splitlines() if l]:
+        nm("connection", "delete", HOTSPOT_CON, check=False)
+    nm("connection", "add", "type", "wifi", "ifname", "wlan0", "con-name", HOTSPOT_CON,
+       "wifi.ssid", ssid, "wifi.mode", "ap", "wifi.band", "bg", "wifi.channel", "6",
+       "802-11-wireless-security.key-mgmt", "wpa-psk", "802-11-wireless-security.psk", psk,
+       "802-11-wireless-security.proto", "rsn", "802-11-wireless-security.pairwise", "ccmp",
+       "802-11-wireless-security.group", "ccmp",
+       "ipv4.method", "shared", "ipv4.addresses", f"{HOTSPOT_IP}/24",
+       "connection.autoconnect", "no")
+    log(f"created hotspot profile '{ssid}'")
 
 
 def hotspot(ssid, psk):
@@ -128,13 +119,6 @@ def hotspot(ssid, psk):
     for c in wifi_cons():
         if c != HOTSPOT_CON:
             nm("connection", "down", c, check=False)
-    # If the hotspot was up before and is being re-armed (new code), take it
-    # fully down first. Bouncing the profile while it is active leaves the
-    # firmware AP advertising but refusing every client, with no log.
-    if HOTSPOT_CON in [l.split(":")[0] for l in nm("connection", "show", "--active").splitlines()]:
-        nm("connection", "down", HOTSPOT_CON, check=False)
-        nm("device", "disconnect", "wlan0", check=False)
-        time.sleep(2)
     rc, out = nm("connection", "up", HOTSPOT_CON, check=False, timeout=30)
     if rc != 0:
         raise Fail(f"could not start the hotspot: {out[:160]}")
