@@ -10,6 +10,8 @@ else is accepted. Every call is logged with `logger -t shoebill-wifi`.
     wifi.py hotspot SSID PASS      -> bring up the setup hotspot (radio = AP only)
     wifi.py scan                   -> known nearby networks (hotspot mode only)
     wifi.py join SSID              (passphrase on stdin) -> verify-then-trust a new network
+    wifi.py connect UUID           -> join an existing saved client profile (its stored key)
+    wifi.py forget UUID            -> delete a saved client profile (never AP/ethernet)
     wifi.py stop                   -> hotspot off, back to a registered network
 
 `hotspot` and `join` are mutually exclusive on the one radio: while the hotspot
@@ -294,6 +296,7 @@ def join(ssid, psk):
         raise Fail("that network name will not work")
     if psk and not (PASS_MIN <= len(psk) <= PASS_MAX):
         raise Fail("a Wi-Fi password has 8 to 63 characters")
+    was_hotspot = hotspot_up()
     nft_off()
     name = MANAGED_PREFIX + re.sub(r"[^A-Za-z0-9_-]", "_", ssid)[:40]
     if name in con_names():
@@ -332,16 +335,63 @@ def join(ssid, psk):
     nm("connection", "down", name, check=False)
     nm("connection", "delete", name, check=False)
     try:
-        bring_hotspot_up()
+        if was_hotspot:
+            bring_hotspot_up()
+        else:
+            stop()
     except Exception as e:
-        log(f"join failed and hotspot did not return: {e}")
-        raise Fail(f"could not join that network, and the hotspot could not be restarted: {e}")
+        log(f"join failed and fallback did not recover cleanly: {e}")
     raise Fail("could not join that network with that password")
 
 
+def _client_profile_fields(uuid):
+    """Settings for a saved client Wi-Fi profile, refusing anything else."""
+    show = nm("connection", "show", "uuid", uuid).splitlines()
+    fields = {}
+    for l in show:
+        if ":" in l:
+            k, v = l.split(":", 1)
+            fields[k] = v.replace("\\:", ":").strip()
+    if fields.get("connection.type") != "802-11-wireless":
+        raise Fail("that profile is not a Wi-Fi connection")
+    if fields.get("802-11-wireless.mode", "infrastructure") == "ap" or fields.get("connection.id") == HOTSPOT_CON:
+        raise Fail("that profile is an access point, not a saved Wi-Fi network")
+    return fields
+
+
+def connect_saved(uuid):
+    """Join an already-saved client profile using its stored password."""
+    f = _client_profile_fields(uuid)
+    ssid = f.get("802-11-wireless.ssid") or f.get("connection.id")
+    if client_connected() and status().get("ssid") == ssid:
+        return {"ok": True, "ip": wlan_ip(), "ssid": ssid}
+    for c in wifi_cons():
+        nm("connection", "down", c, check=False)
+    time.sleep(1.5)
+    rc, out = nm("connection", "up", "uuid", uuid, check=False, timeout=45)
+    for _ in range(8):
+        if rc == 0 and client_connected():
+            ip = wlan_ip()
+            log(f"connected saved profile {uuid} ({ssid!r}) at {ip}")
+            return {"ok": True, "ip": ip, "ssid": ssid}
+        time.sleep(1)
+    log(f"connect saved {ssid!r} failed: {out[:120]}")
+    raise Fail(f"could not join {ssid}")
+
+
+def forget(uuid):
+    """Forget a saved client profile by UUID. Never touches AP or wired profiles."""
+    f = _client_profile_fields(uuid)
+    ssid = f.get("802-11-wireless.ssid") or f.get("connection.id")
+    nm("connection", "down", "uuid", uuid, check=False)
+    nm("connection", "delete", "uuid", uuid)
+    log(f"forgot saved profile {uuid} ({ssid!r})")
+    return {"ok": True}
+
+
 def main():
-    if len(sys.argv) < 2 or sys.argv[1] not in ("status", "scan", "hotspot", "join", "stop"):
-        print("usage: wifi.py status|scan|hotspot SSID PASS|join SSID|stop", file=sys.stderr)
+    if len(sys.argv) < 2 or sys.argv[1] not in ("status", "scan", "hotspot", "join", "connect", "forget", "stop"):
+        print("usage: wifi.py status|scan|hotspot SSID PASS|join SSID|connect UUID|forget UUID|stop", file=sys.stderr)
         sys.exit(2)
     op = sys.argv[1]
     try:
@@ -364,6 +414,14 @@ def main():
                 if len(sys.argv) != 3:
                     raise Fail("usage: wifi.py join SSID  (password on stdin)")
                 out = join(sys.argv[2], sys.stdin.readline().rstrip("\n"))
+            elif op == "connect":
+                if len(sys.argv) != 3:
+                    raise Fail("usage: wifi.py connect UUID")
+                out = connect_saved(sys.argv[2])
+            elif op == "forget":
+                if len(sys.argv) != 3:
+                    raise Fail("usage: wifi.py forget UUID")
+                out = forget(sys.argv[2])
             elif op == "stop":
                 out = stop()
             print(json.dumps(out))
