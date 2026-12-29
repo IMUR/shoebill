@@ -35,12 +35,9 @@ fn clear_off_status(app: &App) {
 }
 
 pub async fn run(app: Arc<App>) {
-    let cfg = app.cfg().capture;
-    if !cfg.enabled {
+    if !app.cfg().capture.enabled {
         return; // capture.enabled=false remains web-only mode.
     }
-    let line = command_line(&cfg);
-    let channels = cfg.channels as usize;
     let mut enabled = app.source1_enabled.subscribe();
     loop {
         // Web-only mode never starts this task. In full mode an intentionally
@@ -51,6 +48,11 @@ pub async fn run(app: Arc<App>) {
                 return;
             }
         }
+        // Re-read after every restart: Save may have changed the device,
+        // channel count or custom capture command while this task was alive.
+        let cfg = app.cfg().capture;
+        let line = command_line(&cfg);
+        let channels = cfg.channels as usize;
         tracing::info!("capture: {line}");
         let result = run_once(&app, &line, channels, &mut enabled).await;
         match result {

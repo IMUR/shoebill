@@ -7,11 +7,12 @@ Written 2026-12-28 evening so a fresh session/agent can continue with **zero pri
 ## 0. TL;DR for the next agent
 
 1. **Shoebill on the Pi is standalone and working.** `0.3.7` is running on `192.168.254.136` (Wi-Fi `Internet Tube`) and reachable over ethernet `192.168.254.128`, listening (`arecord` running), `https://birds.shoes` returning **200**, `shoebill.local` → `.136`. It has **zero BirdNET-Pi runtime dependency** and BirdNET-Pi's old folders have been moved off their live paths into a backup stash (`/var/backups/birdnet-pi-retired-20261228-165902/`). Do **not** delete that stash or `/var/backups/shoebill-before-*` — they are the rollback lifelines.
-2. **Birdcall S3 is complete on branch `birdcall/m0-s3-capture` (checked out).** ESP-IDF **`v6.1` (`fff9895c`)** builds and runs signed C++ firmware on the attached XIAO ESP32-C5 on the frozen two-slot OTA partition layout with **zero eFuse changes**. The IM73D122 is wired: **stride 2, 384,000 raw words/s, 50.35% ones, stable MSB-first**. The full **600.007 s** stream carried **28,800,384 samples** with **zero DMA overruns, ring drops, receiver gaps or late frames**; filter CPU was **11.257%** at 160 MHz. The clean-tone FFT peaked at **999.756 Hz**, **60.661 dB** above median non-harmonic noise, with zero clipping. Exact results and the 5 GHz channel-48 workaround are in `birdcall/README.md` → **S3 hardware results**.
-3. **Next actions:**
-   - **S1 and S2 on the Pi are next, only with the owner present and watching** (Section 4, Step 3): 60 s BLE scan, then GATT/memory probe, with capture continuity and the exact Bluetooth rollback recorded there. Production Shoebill was not changed by S3.
-   - The C5 is left running the signed **release S3 image** (capture active, Wi-Fi/bench USB console excluded). Development firmware is signed too, but its Wi-Fi/stream commands exist only in non-release builds. Do not power-cycle unnecessarily.
-   - After S1/S2: remaining link OTA signature/rollback tests S7/S6, then M1 Shoebill sources. Pure host work can continue on branch without touching Pi hardware.
+2. **Birdcall S3 is complete and included in the current `birdcall/m1-sources` branch.** ESP-IDF **`v6.1` (`fff9895c`)** builds and runs signed C++ firmware on the attached XIAO ESP32-C5 on the frozen two-slot OTA partition layout with **zero eFuse changes**. The IM73D122 is wired: **stride 2, 384,000 raw words/s, 50.35% ones, stable MSB-first**. The full **600.007 s** stream carried **28,800,384 samples** with **zero DMA overruns, ring drops, receiver gaps or late frames**; filter CPU was **11.257%** at 160 MHz. The clean-tone FFT peaked at **999.756 Hz**, **60.661 dB** above median non-harmonic noise, with zero clipping. Exact results and the 5 GHz channel-48 workaround are in `birdcall/README.md` → **S3 hardware results**.
+3. **Current software work and next actions:**
+   - **M1a is implemented on `birdcall/m1-sources` (checked out), not deployed to the Pi:** additive `shoebill.db` source tables, authenticated safe source API + SSE, watch-driven built-in capture off/on, and **Settings → Microphones** with a working immediate switch. Intentional Off is quiet; web-only mode rejects the switch. Local controlled-process verification proved Off kills the child, On starts a fresh PID and capture reports live. **This is only M1a, not full M1 or Add a birdcall.**
+   - Next software slices: **M1b** per-source runtime/fair scoring/attribution, **M2** authenticated Birdcall link, then **M3 Add a birdcall** pairing UI. Do not expose a dead Add button or claim pairing works before those land. S1/S2 and firmware S4 remain required hardware gates before real Pi pairing.
+   - **S1/S2 on the Pi require the owner present and watching** (Section 4, Step 3). Production Shoebill remains `0.3.7`; M1a has not been deployed and capture/scoring parity is unchanged.
+   - The C5 remains on the signed **release S3 image** (capture active, Wi-Fi/bench USB console excluded). Do not power-cycle unnecessarily.
 
 ---
 
@@ -25,8 +26,9 @@ Two remotes — names are non-obvious (`origin` is NOT GitHub):
 - `gh` CLI is **not installed/authed** on `cooperator`. Push branches and give PR URLs (`https://github.com/IMUR/shoebill/pull/new/<branch>`). Never force-push.
 - Branches right now:
   - `main` = `5ebcbf8` (synced to both remotes, matches Pi source for `0.3.7` + hotspot scan snapshot fix).
-  - `birdcall/m0-scaffold` = `main` + scaffold `74f80bc` + handoff/remote-access documentation through `e3ee962`.
-  - **`birdcall/m0-s3-capture` (checked out)** builds on that scaffold with the real capture task, PSRAM ring, development-only Wi-Fi/serial bench, desktop receiver/FFT tools, separate release build and S3 measurements. `src/` and the Python scoring worker remain untouched.
+  - `birdcall/m0-scaffold` = `main` + scaffold `74f80bc` + handoff/remote-access/wiring documentation.
+  - `birdcall/m0-s3-capture` adds the real capture task, PSRAM ring, development-only Wi-Fi/serial bench, receiver/FFT tools, separate release build and S3 measurements.
+  - **`birdcall/m1-sources` (checked out)** includes S3 plus M1a built-in microphone persistence, API and UI controls. `birds.db` and the Python scoring worker remain untouched.
 
 ### Hard project rules (from `AGENTS.md`, PRD §14, and owner)
 - **`birds.db` keeps BirdNET-Pi's table layout** (`birds.db` is now at `/var/lib/shoebill/birds.db`, schema unchanged). New tables/columns go in `shoebill.db`.

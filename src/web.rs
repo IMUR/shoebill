@@ -357,7 +357,7 @@ async fn status(State(app): S) -> Json<Value> {
     };
     let full = cfg.capture.enabled;
     let sources = screens::build_sources(&app).unwrap_or(screens::SourcesOut { sources: Vec::new(), max_sources: 2, struggling: false });
-    let source1_enabled = sources.sources.iter().find(|s| s.id == 1).map(|s| s.enabled).unwrap_or(false);
+    let source1_enabled = *app.source1_enabled.borrow();
     let capture_enabled = full && source1_enabled;
     let hearing_audio = capture_enabled && st.capture_ok && silent_for.map(|s| s < 5).unwrap_or(false);
     let listening = hearing_audio && st.worker_ok && loaded;
@@ -1261,6 +1261,17 @@ mod tests {
         w.app.db.set_source_removed_for_test(1, true);
         let (status, _, _) = send(&w, "PUT", "/api/sources/1", Some(json!({"enabled":false})), &auth).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn source_switch_is_unavailable_while_only_showing_saved_detections() {
+        let w = owned("sources-web-only");
+        let basic = base64::engine::general_purpose::STANDARD.encode("fella:pancakes");
+        let auth = [("authorization", format!("Basic {basic}"))];
+        let (status, _, _) = send(&w, "PUT", "/api/sources/1", Some(json!({"enabled":true})), &auth).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(!*w.app.source1_enabled.borrow());
+        assert!(!w.app.db.source(1).unwrap().unwrap().enabled);
     }
 
     #[tokio::test]

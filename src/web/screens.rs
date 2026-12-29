@@ -279,6 +279,10 @@ pub(super) struct SourceUpdate {
 /// Turn one microphone on or off immediately. Database first, then the
 /// capture watcher, then the announcement to every open screen.
 pub(super) async fn set_source(State(app): S, Path(id): Path<i64>, Json(update): Json<SourceUpdate>) -> Api<Json<SourceOut>> {
+    let _guard = app.source_update.lock().await;
+    if !app.cfg().capture.enabled {
+        return Err(bad("Listening is not available while this device is only showing saved detections"));
+    }
     let Some(source) = app.db.source(id)? else {
         return Err(not_found("no such microphone"));
     };

@@ -3,20 +3,31 @@
   import type { SourceOut } from '../../lib/api/SourceOut';
   import type { SourcesOut } from '../../lib/api/SourcesOut';
   import { useLoad } from '../../lib/load.svelte';
+  import { app } from '../../lib/state.svelte';
 
-  const sources = useLoad(() => get<SourcesOut>('/api/sources'), { on: ['source'] });
+  const sources = useLoad(() => get<SourcesOut>('/api/sources'), { on: ['source'], every: 5000 });
   let pending = $state<Record<number, boolean>>({});
   let rowErrors = $state<Record<number, string>>({});
 
   function statusLabel(source: SourceOut): string {
+    if (app.webOnly) return 'Showing saved detections';
     if (!source.enabled) return 'Off';
     if (source.ok && source.silent_seconds != null && source.silent_seconds < 5) return 'Listening';
-    if (source.error || (source.silent_seconds != null && source.silent_seconds >= 10)) return 'Not heard';
+    if (source.error || (source.silent_seconds != null && source.silent_seconds >= 10)) return `Not heard for ${formatDuration(source.silent_seconds)}`;
     return 'Starting';
   }
 
+  function formatDuration(seconds: number | null): string {
+    if (seconds == null) return 'a while';
+    if (seconds < 60) return `${seconds} seconds`;
+    const minutes = Math.floor(seconds / 60);
+    if (minutes < 60) return `${minutes} minute${minutes === 1 ? '' : 's'}`;
+    const hours = Math.floor(minutes / 60);
+    return `${hours} hour${hours === 1 ? '' : 's'}`;
+  }
+
   async function toggle(source: SourceOut) {
-    if (pending[source.id]) return;
+    if (app.webOnly || pending[source.id]) return;
     pending[source.id] = true;
     delete rowErrors[source.id];
     try {
@@ -43,7 +54,7 @@
           role="switch"
           aria-checked={source.enabled}
           aria-label={`Listen with ${source.name}`}
-          disabled={!!pending[source.id]}
+          disabled={app.webOnly || !!pending[source.id]}
           onclick={() => toggle(source)}
         >
           <span class="grow">

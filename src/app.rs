@@ -34,6 +34,9 @@ pub struct App {
     pub restart_capture: Notify,
     /// Source 1's saved on/off state. Capture follows the latest value.
     pub source1_enabled: watch::Sender<bool>,
+    /// Serializes database + watch updates so concurrent rapid toggles cannot
+    /// leave capture following a different value from the saved source row.
+    pub source_update: tokio::sync::Mutex<()>,
     pub refresh_species: Notify,
     pub last_hearing: Mutex<Option<String>>,
     /// Who may use this device, and the live sessions (see `signin.rs`).
@@ -161,6 +164,7 @@ impl App {
             worker: OnceLock::new(),
             restart_capture: Notify::new(),
             source1_enabled,
+            source_update: tokio::sync::Mutex::new(()),
             refresh_species: Notify::new(),
             last_hearing: Mutex::new(None),
             signin,
