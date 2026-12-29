@@ -18,6 +18,18 @@
 
 Reference parity recording is also independent at `/var/lib/shoebill/testdata/Pica pica_30s.wav`.
 
+### BirdNET-Pi folders removed from live paths and stashed (done 2026-12-28, 16:59 PST)
+
+Rather than leaving the old folders in place for a soak, they were **moved off their live paths into a root-only stash on the same filesystem** (instant atomic rename, zero file copying, and Shoebill's `shoebill`/`arecord`/worker PIDs all stayed running — **zero capture interruption**):
+
+- Stash location (mode `0700` root): **`/var/backups/birdnet-pi-retired-20261228-165902/`**, containing `BirdNET-Pi/`, `BirdSongs/`, `phpsysinfo/`, `etc-birdnet/`, `home-hidden/.gotty` and `etc-avahi-http.service`. Contents are complete and unmodified.
+- Before moving, verified **all 46 DB rows' audio clips exist in `/var/lib/shoebill/clips`** using the server's exact path rule (`By_Date/<date>/<names::safe(com)>/<File_Name>` where `names::safe` strips `'` and replaces spaces with `_`, see `src/names.rs:54`).
+- `birdnet`'s `/home/birdnet/.bashrc` (previously a symlink into `BirdNET-Pi/templates/bashrc`) was materialized as a regular `birdnet:birdnet` `0644` file. The broken `~/.gotty` symlink was moved into the stash.
+- `/etc/avahi/services/http.service` (Bonjour advertisement label `BirdNET-Pi %h`) was moved into the stash and `avahi-daemon` restarted: `shoebill.local` still resolves to `192.168.254.136` from LAN and Pi.
+- `/var/lib/shoebill/wheels/` now holds `tflite_runtime-2.17.1-*.whl` alongside the installed `/var/lib/shoebill/venv`, so rebuilding the venv never needs BirdNET-Pi files either.
+- Verified afterwards: **zero symlinks anywhere in `/home/birdnet`, `/etc`, `/var/lib/shoebill` point to retired BirdNET paths**; zero open fds / mapped `.so` files in `shoebill` or worker reference them; `https://birds.shoes/` is 200; zero new journal warnings/errors.
+- **What this means:** `/home/birdnet/BirdNET-Pi`, `/home/birdnet/BirdSongs`, `/home/birdnet/phpsysinfo` and `/etc/birdnet` **no longer exist at those paths** — any leftover script or check expecting BirdNET-Pi in its old home will now fail cleanly rather than finding stale files. If ever needed, restore a folder instantly with `sudo mv /var/backups/birdnet-pi-retired-20261228-165902/<folder> /home/birdnet/` (or `/etc/birdnet` for `etc-birdnet`). Note `deploy/import-birdnet` (`/etc/birdnet/birdnet.conf` default path) is a one-time legacy migration tool and is expected not to find `/etc/birdnet` now.
+
 - **Parity gate (run while service was stopped):** `Pica pica` scores `0.9120, 0.9316, 0.8857` (`parity: PASS`), `XNNPACK: off`, `peak memory: 171.6 MB`, `time per 15 s of audio: 4.18 s`, model loaded in 0.36 s.
 - **Cutover downtime:** stop issued 16:35:33.47 PST → `arecord` + `shoebill 0.3.6 (listening)` at 16:35:51.09 PST (**17.6 s** downtime to listening) → `worker ready (tflite_runtime 2.17.1 (no XNNPACK))` at 16:35:53.05 PST (**19.6 s** to worker ready).
 - **Zero BirdNET-Pi open files:** `/proc/<shoebill>/fd` shows only `/var/lib/shoebill/birds.db*` and `shoebill.db*`; worker cmdline is `/var/lib/shoebill/venv/bin/python3 ... --model-dir /var/lib/shoebill/model`; worker open model fds and all loaded Python extension `.so` files come from `/var/lib/shoebill/venv/lib/python3.13/site-packages/...` and `/var/lib/shoebill/model/...`. Note `shoebill` spawns `worker.python` directly without sourcing venv activation scripts, so `VIRTUAL_ENV` is **not** set in worker env — venv selection is proven by `pyvenv.cfg` next to `venv/bin/python3` and the `site-packages` `.so` paths in `/proc/<worker>/maps`.
