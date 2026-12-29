@@ -40,11 +40,13 @@ import sys
 import time
 
 HOTSPOT_CON = "shoebill-setup"
+HOTSPOT_SSID = "shoebill"
 HOTSPOT_IP = "10.99.99.1"
 PORTAL_PORT = 8091
 NFT_TABLE = "shoebill-setup"
 DNS_SHARED_CONF = "/etc/NetworkManager/dnsmasq-shared.d/shoebill-captive.conf"
 LOCK_FILE = "/run/shoebill-wifi.lock"
+SCAN_SNAPSHOT = "/run/shoebill-wifi-scan.json"
 MANAGED_PREFIX = "shoebill-"
 SSID_MAX = 32
 PASS_MIN, PASS_MAX = 8, 63
@@ -190,12 +192,44 @@ def ensure_profile(ssid, psk):
     log(f"created hotspot profile '{ssid}'")
 
 
+def _save_scan_snapshot(nets):
+    tmp = SCAN_SNAPSHOT + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(nets, f)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, SCAN_SNAPSHOT)
+
+
+def _clear_scan_snapshot():
+    try:
+        os.remove(SCAN_SNAPSHOT)
+    except OSError:
+        pass
+
+
 def hotspot(ssid, psk):
     if not ssid or len(ssid.encode()) > SSID_MAX or re.search(r"[\n\r]", ssid):
         raise Fail("that hotspot name will not work")
     if not (PASS_MIN <= len(psk) <= PASS_MAX):
         raise Fail("a hotspot password has 8 to 63 characters")
     nft_off()
+    # Do ONE real STA-mode scan on ALL channels BEFORE the radio becomes an AP.
+    # Once in AP mode the kernel BSS cache expires non-home-channel networks
+    # after ~15s (and in-AP firmware scans time out), which otherwise leaves
+    # only the strongest adjacent-channel network on the popup. Saving our own
+    # snapshot means the phone sees the full nearby list for all of setup.
+    if not hotspot_up():
+        try:
+            nm("device", "wifi", "rescan", "ifname", "wlan0", check=False, timeout=15)
+            time.sleep(4)
+            snap = parse_scan(nm("--fields", "SSID,SIGNAL,SECURITY", "device", "wifi", "list", "ifname", "wlan0", "--rescan", "no"))
+            if snap:
+                _save_scan_snapshot(snap)
+        except Exception as e:
+            log(f"pre-hotspot scan warning: {e}")
+    else:
+        # Already an AP: never rescan; carry forward snapshot if present.
+        pass
     for c in wifi_cons():
         nm("connection", "down", c, check=False)
     # One settle after the client disconnects, then one clean AP bring-up.
@@ -248,6 +282,7 @@ def stop():
     downed, so `stop` explicitly brings up the best registered client profile.
     It never races itself (flock above) and never touches AP-mode profiles."""
     nft_off()
+    _clear_scan_snapshot()
     for c in wifi_cons():
         nm("connection", "down", c, check=False)
     for _ in range(12):
@@ -267,27 +302,48 @@ def stop():
     return {"ok": False, "ip": None, "error": "no registered network in reach"}
 
 
-def scan():
-    """Networks NetworkManager already knows. Deliberately does NOT request a
-    firmware rescan: `brcmfmac` in AP mode cannot scan, and forcing one stalls
-    and times out in the firmware (brcmf_escan_timeout). `--rescan no` returns
-    in milliseconds and never touches the radio."""
-    if not hotspot_up():
-        raise Fail("scan is only available in hotspot mode")
-    out = nm("--fields", "SSID,SIGNAL,SECURITY", "device", "wifi", "list", "ifname", "wlan0", "--rescan", "no")
-    own = hotspot_ssid()
+def parse_scan(out):
+    """Parse terse SSID:SIGNAL:SECURITY lines into a list of network dicts,
+    skipping hidden and our own hotspot SSID and deduplicating by SSID."""
+    own = HOTSPOT_SSID
+    try:
+        own = hotspot_ssid() if hotspot_up() else HOTSPOT_SSID
+    except Exception:
+        own = HOTSPOT_SSID
     seen = {}
     for line in out.splitlines():
         parts = [x.replace("\\:", ":") for x in re.split(r"(?<!\\):", line)]
         if len(parts) < 3 or not parts[0] or not parts[1].isdigit():
-            continue  # hidden networks (empty ssid) cannot be chosen by name
+            continue
         ssid, sig, sec = parts[0], int(parts[1]), ":".join(parts[2:])
         if ssid == own:
-            continue  # the phone is already on our own hotspot
-        if ssid not in seen or seen[ssid][0] < sig:
-            seen[ssid] = (sig, sec, "--" not in sec)
-    nets = [{"ssid": s, "signal": v[0], "security": v[1], "protected": v[2]} for s, v in seen.items()]
-    return sorted(nets, key=lambda n: -n["signal"])
+            continue
+        if ssid not in seen or seen[ssid]["signal"] < sig:
+            seen[ssid] = {"ssid": ssid, "signal": sig, "security": sec, "protected": "--" not in sec}
+    return list(seen.values())
+
+
+def scan():
+    """The full pre-AP scan snapshot merged with whatever is currently cached.
+
+    Never requests a firmware scan in AP mode (brcmfmac scan stalls and kernel
+    BSS expiry after ~15s otherwise shrink the list to adjacent-channel APs).
+    """
+    if not hotspot_up():
+        raise Fail("scan is only available in hotspot mode")
+    merged = {}
+    try:
+        with open(SCAN_SNAPSHOT) as f:
+            for n in json.load(f):
+                if n.get("ssid") and n["ssid"] != HOTSPOT_SSID:
+                    merged[n["ssid"]] = n
+    except Exception:
+        pass
+    for n in parse_scan(nm("--fields", "SSID,SIGNAL,SECURITY", "device", "wifi", "list", "ifname", "wlan0", "--rescan", "no")):
+        s = n["ssid"]
+        if s not in merged or merged[s]["signal"] < n["signal"]:
+            merged[s] = n
+    return sorted(merged.values(), key=lambda n: -n["signal"])
 
 
 def join(ssid, psk):
@@ -298,6 +354,8 @@ def join(ssid, psk):
         raise Fail("a Wi-Fi password has 8 to 63 characters")
     was_hotspot = hotspot_up()
     nft_off()
+    if not was_hotspot:
+        _clear_scan_snapshot()
     name = MANAGED_PREFIX + re.sub(r"[^A-Za-z0-9_-]", "_", ssid)[:40]
     if name in con_names():
         nm("connection", "delete", name)
