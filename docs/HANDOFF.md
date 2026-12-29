@@ -1,5 +1,22 @@
 # Handoff: moving the shoebill device from BirdNET-Pi to this build
 
+## Live device — `0.3.7` (deployed 2026-12-28, 17:44 PST over ethernet)
+
+**Deployed binary: `shoebill 0.3.7`** (sha256 `df01b605c47be914c3169e06f37ae448e756bb31460d9dd481b111ab8f074562`). Self-contained paths from `0.3.6` unchanged (all `/var/lib/shoebill`). Rollback backup (0.3.6 binary and previous `wifi_app.py`): `/var/backups/shoebill-before-037-20261228-174448/`.
+
+- **Whisplay built-in `WiFi` screen model (final, per owner): NO available-Wi-Fi list on the device.** Exactly three screens:
+  1. Main list = `Back`, `Hotspot setup`, and **registered (saved) client networks only**. Saved network actions: `Back` / `Join` (stored key via helper `connect UUID`, pre-selected when not active) / `Forget` (`forget UUID`, never pre-selected, removes SSID from the in-memory list immediately).
+  2. Saved-network actions list (`Back` / `Join` / `Forget`).
+  3. **`Hotspot setup` starts the hotspot immediately** (`POST /api/setup/start` with `{}`, no target lock from device) and shows `Code: <8 digits>` on a **single-row screen** (`title` = code, `meta` = `Hold select to stop hotspot`). Because it has one row, short clicks keep selection on it and **long-press always stops hotspot via `/api/setup/stop` and returns to main list**.
+  - **The available Wi-Fi list is ONLY on the phone's captive-portal popup**: started with no target, portal `init()` sees `ssid: null` from `/api/setup/target` and calls `loadNetworks()` (shows nearby scan list automatically). Portal `s-pass` also states plainly what joining a network does (if it joins, hotspot turns off and device connects to that Wi-Fi; if it fails, it returns to `shoebill`). The server-side target lock (`Session.target`) remains supported if started via `/api/setup/start` with `{"ssid": ...}`.
+- **Root cause of "holding long-press did nothing on Back" (`0.3.5`) fixed and structurally prevented:** `0.3.5` `refresh_async()` spawned nonexistent `self._refresh_avail` (real method was `_load_available`) on daemon `tick`, setting `busy=True` then dying in `AttributeError` so `busy` stayed `True` forever; `if busy: return` sat before `Back` (short clicks still moved the cursor). Now:
+  - `avail` screen and `_refresh_avail`/`_load_available` no longer exist.
+  - **`Back` is checked strictly before `if busy: return`.**
+  - `_refresh_saved` releases `busy` inside **`finally`** so no exception can stick `busy`.
+  - **`exit_gesture="quad_click"`** on `whisplay-wifi` (`builtin_app()`): 4 rapid button clicks trigger `_request_exit` at daemon level (releases internal app focus straight back to desktop), never touching app code.
+- **Verified on device over ethernet:** `cargo test` 96 pass; local structural tests passed (forced `_collect_saved` exception still clears `busy`; Back works even with `busy=True`; 20 short clicks on hotspot screen keep index 0 and long-press stops hotspot). Daemon restarted and `app.launch` on `whisplay-wifi` held **26 s** (past 20 s `tick` refresh interval) with **zero `AttributeError`**, exited to desktop cleanly; `app.list` reports `exit_gesture: quad_click`.
+- **Current Wi-Fi state right now:** `Internet Tube` is **not registered** on the Pi (the owner's earlier physical `Forget` test deleted it, and the broken `Available Wi-Fi` screen then prevented re-adding it before reboot). So Pi booted on ethernet only (`eth0` `192.168.254.128`, `wlan0` disconnected, hotspot off). Ready for the real hand test from zero saved Wi-Fi via the screen.
+
 ## Live device — self-contained paths on `0.3.6` (cut over 2026-12-28, 16:35 PST / 2026-12-29 00:35 UTC)
 
 **Shoebill now runs with ZERO runtime dependency on BirdNET-Pi paths.** Binary is unchanged: `shoebill 0.3.6`, sha256 `f8d9e856d67bce5bc325858d4a57fc4176df6ded600be36646e559d23806c302` (backup copy in `/var/backups/shoebill-before-selfcontained-20261229-003514/shoebill`). `birdnet` has passwordless sudo. Pi reachable on Wi-Fi `192.168.254.136` only (ethernet unplugged); Caddy still terminates HTTPS for `https://birds.shoes` (HTTP 200) and proxies to `127.0.0.1:8090`.
