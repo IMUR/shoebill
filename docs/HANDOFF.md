@@ -1,5 +1,61 @@
 # Handoff: moving the shoebill device from BirdNET-Pi to this build
 
+## Live device — self-contained paths on `0.3.6` (cut over 2026-12-28, 16:35 PST / 2026-12-29 00:35 UTC)
+
+**Shoebill now runs with ZERO runtime dependency on BirdNET-Pi paths.** Binary is unchanged: `shoebill 0.3.6`, sha256 `f8d9e856d67bce5bc325858d4a57fc4176df6ded600be36646e559d23806c302` (backup copy in `/var/backups/shoebill-before-selfcontained-20261229-003514/shoebill`). `birdnet` has passwordless sudo. Pi reachable on Wi-Fi `192.168.254.136` only (ethernet unplugged); Caddy still terminates HTTPS for `https://birds.shoes` (HTTP 200) and proxies to `127.0.0.1:8090`.
+
+### Config paths (all four moved under `/var/lib/shoebill`)
+
+`/etc/shoebill/shoebill.toml` is `birdnet:birdnet` mode `600`. Edited via `sudo -u birdnet /usr/local/bin/shoebill set --config /etc/shoebill/shoebill.toml ...` (never run `shoebill set` as root — it writes `0600` owned by root and the service then cannot read it). `Config::save` also wrote the explicit default `trusted_proxy = false` (no behaviour change). `worker.xnnpack = false`, `worker.threads = 0`, `clips.format = "mp3"` are unchanged.
+
+| Setting | Before | Now |
+|---|---|---|
+| `paths.data_dir` | `/var/lib/shoebill` | `/var/lib/shoebill` (unchanged; holds `shoebill.db` and `shoebill_worker.py`) |
+| `paths.birds_db` | `/home/birdnet/BirdNET-Pi/scripts/birds.db` | `/var/lib/shoebill/birds.db` (`birdnet:birdnet` `664`, WAL, copied via SQLite online backup after clean stop: `integrity_check=ok`, 46 rows) |
+| `paths.clips_dir` | `/home/birdnet/BirdSongs/Extracted` | `/var/lib/shoebill/clips` (`By_Date` copied with `cp -a`) |
+| `paths.model_dir` | `/home/birdnet/BirdNET-Pi/model` | `/var/lib/shoebill/model` (full model folder; the pre-existing broken `labels_flickr.txt` symlink in the source was removed from the copy) |
+| `worker.python` | `/home/birdnet/BirdNET-Pi/birdnet/bin/python3` | `/var/lib/shoebill/venv/bin/python3` (system Python 3.13.5 venv, offline wheels `numpy==2.5.5` + `tflite_runtime==2.17.1`, owned `birdnet:birdnet`) |
+
+Reference parity recording is also independent at `/var/lib/shoebill/testdata/Pica pica_30s.wav`.
+
+- **Parity gate (run while service was stopped):** `Pica pica` scores `0.9120, 0.9316, 0.8857` (`parity: PASS`), `XNNPACK: off`, `peak memory: 171.6 MB`, `time per 15 s of audio: 4.18 s`, model loaded in 0.36 s.
+- **Cutover downtime:** stop issued 16:35:33.47 PST → `arecord` + `shoebill 0.3.6 (listening)` at 16:35:51.09 PST (**17.6 s** downtime to listening) → `worker ready (tflite_runtime 2.17.1 (no XNNPACK))` at 16:35:53.05 PST (**19.6 s** to worker ready).
+- **Zero BirdNET-Pi open files:** `/proc/<shoebill>/fd` shows only `/var/lib/shoebill/birds.db*` and `shoebill.db*`; worker cmdline is `/var/lib/shoebill/venv/bin/python3 ... --model-dir /var/lib/shoebill/model`; worker open model fds and all loaded Python extension `.so` files come from `/var/lib/shoebill/venv/lib/python3.13/site-packages/...` and `/var/lib/shoebill/model/...`. Note `shoebill` spawns `worker.python` directly without sourcing venv activation scripts, so `VIRTUAL_ENV` is **not** set in worker env — venv selection is proven by `pyvenv.cfg` next to `venv/bin/python3` and the `site-packages` `.so` paths in `/proc/<worker>/maps`.
+- **RAM (steady state):** ~97 MiB free / ~143 MiB available of 415 MiB; worker RSS ~86–118 MB while scoring, shoebill RSS ~15 MB.
+
+### Legacy BirdNET-Pi prune (done 2026-12-28 16:38 PST)
+
+All removed files/symlinks were preserved with `cp -a --parents` under `/var/backups/shoebill-before-selfcontained-20261229-003514/legacy/` (plus `manifest.txt` and `symlinks-before.txt`). OS packages were **not** removed (`dpkg` untouched).
+
+- `php8.4-fpm` disabled and stopped (`inactive` / `disabled`; socket no longer active). `phpsessionclean.timer` and PHP packages left installed.
+- The 10 BirdNET-Pi unit symlinks (`birdnet_analysis`, `birdnet_recording`, `birdnet_log`, `birdnet_stats`, `chart_viewer`, `custom_recording`, `spectrogram_viewer`, `web_terminal`, `livestream`, `home-birdnet-BirdSongs-StreamData.mount`) were **symlinks in `/lib/systemd/system/`** (same dir as `/usr/lib/systemd/system/`) into `~/BirdNET-Pi/templates/`, not `/etc/systemd/system/`. All removed after verifying `inactive`/`disabled`; `systemctl list-unit-files` now lists none of them. `/etc/init.d/icecast2` and its `rc*.d` links moved to backup (`icecast2` was already `inactive`/`disabled`).
+- `avahi-alias@shoebill.local.service` disabled and removed, plus `/etc/systemd/system/multi-user.target.wants/avahi-alias@shoebill.local.service` and the template symlink `/lib/systemd/system/avahi-alias@.service` (its `ExecStart` ran `avahi-publish -a -R %I $(hostname -I | cut -d' ' -f1)` and was pinning `shoebill.local` to `10.99.99.1`). After `systemctl restart avahi-daemon`, `shoebill.local` resolves to `192.168.254.136` from both the Pi and LAN (`cooperator`). No NetworkManager / Wi-Fi settings were touched.
+- `/etc/caddy/Caddyfile`: legacy `http:// { ... }` block (basicauth + BirdNET PHP/stream reverse proxies) replaced with `http:// { redir https://birds.shoes{uri} 307 }`. `http://birds.shoes` and `https://birds.shoes` blocks are byte-identical. Verified `caddy validate` clean, `systemctl reload caddy`, `https://birds.shoes/` = 200, arbitrary Host on `http://192.168.254.136/` = `307` with `Location: https://birds.shoes/` and **no `WWW-Authenticate`**.
+- `deploy/rollback.sh` in the repo now **refuses to run** (exit 1) so it can never hand capture back to BirdNET-Pi. Do not run `stage2-takeover.sh` or `stage3-port80.sh` either — stages 1–3 are historical.
+
+### What still remains on disk — DO NOT DELETE YET (pending owner-confirmed soak)
+
+- `/home/birdnet/BirdNET-Pi/` — entire folder, including original `scripts/birds.db` (+ `-wal`/`-shm` if recreated), `birdnet/` old venv, `model/`, `templates/`. Leave originals untouched during the soak pass as the ultimate safety net. (Note: after cutover, `/home/birdnet/BirdNET-Pi/scripts/birds.db` no longer receives new rows.)
+- `/home/birdnet/BirdSongs/` — `Extracted/By_Date` original clips, `StreamData/`, and PHP `.php`/image symlinks in `Extracted/` (the `.php` symlinks and `favicon.ico` inside `Extracted/` point into `~/BirdNET-Pi`, unused by Shoebill now).
+- `/etc/birdnet/` (`birdnet.conf`), `/home/birdnet/phpsysinfo`, `/etc/avahi/services/http.service` (still advertises `_http._tcp` service name `BirdNET-Pi %h` on port 80; left in place intentionally, backed up at `$BK/avahi-http.service`), PHP OS packages, and root's `/tmp` copies if any.
+- Baseline note: `birds.db` had 46 detections (latest 2026-12-25) before cutover and 46 after; Shoebill has been capturing and scoring continuously with zero worker/chunk warnings.
+
+### Exact rollback from `/var/backups/shoebill-before-selfcontained-20261229-003514/` (`$BK`)
+
+**A. Roll back only the self-contained paths (back to BirdNET-Pi DB/venv/model/clips in place):**
+1. Check whether Shoebill wrote new rows after cutover: `sudo sqlite3 /var/lib/shoebill/birds.db 'SELECT COUNT(*) FROM detections'` (or python3 `sqlite3`) vs the old DB's count. If new rows/clips exist, copy them back first — rolling back the path reverts the DB view to the old file (cutover had 46 == 46).
+2. `sudo systemctl stop shoebill` and confirm `pgrep -x shoebill` and `pgrep -f '[s]hoebill_worker.py'` are empty.
+3. `sudo cp -a "$BK/shoebill.toml" /etc/shoebill/shoebill.toml && sudo chown birdnet:birdnet /etc/shoebill/shoebill.toml && sudo chmod 600 /etc/shoebill/shoebill.toml` (verify `stat -c '%U:%G %a'` = `birdnet:birdnet 600`). Originals at `~/BirdNET-Pi` and `~/BirdSongs` were never modified, so the old paths are already there.
+4. `sudo systemctl start shoebill`, confirm `worker ready` in journal and `curl -s -o /dev/null -w '%{http_code}' https://birds.shoes/` = 200.
+
+**B. Roll back the legacy prune too (only if needed; never restart `birdnet_recording`/`birdnet_analysis` while Shoebill captures):**
+1. Restore preserved unit symlinks and icecast2 init/rc files: `sudo cp -a "$BK/legacy/lib/systemd/system/"* /lib/systemd/system/`, `sudo cp -a "$BK/legacy/etc/init.d/icecast2" /etc/init.d/icecast2` (ensure `0755`), `sudo cp -a "$BK/legacy/etc/rc0.d/"* /etc/rc0.d/` (and `rc1.d`–`rc6.d` from `$BK/legacy/etc/`).
+2. `avahi-alias@shoebill.local.service` (`/etc/systemd/system/` and `multi-user.target.wants/` symlinks) and `php8.4-fpm.service` `.wants` symlink were removed by `systemctl disable` (exact targets in `$BK/legacy/symlinks-before.txt`); recreate with `sudo ln -s /home/birdnet/BirdNET-Pi/templates/avahi-alias@.service /etc/systemd/system/avahi-alias@shoebill.local.service` (if wanted) or simply `sudo systemctl enable --now php8.4-fpm` if restoring PHP.
+3. Restore Caddy: `sudo cp -a "$BK/Caddyfile" /etc/caddy/Caddyfile && sudo caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile && sudo systemctl reload caddy`.
+4. `sudo systemctl daemon-reload`.
+
+**Binary-only rollback (unrelated to paths):** `/usr/local/bin/shoebill` is unchanged (`0.3.6`); earlier binary backups are listed in the sections below.
+
 ## Live device — `0.3.6` (deployed 2026-12-28, 00:16 PST / 16:16 UTC)
 
 **Already deployed: 0.3.6, full mode. This is the production system.** Captures and scores (`arecord` running, Wi-Fi on `Internet Tube` `.136`, `birds.shoes` HTTPS 200). Binary sha256 `f8d9e856d67bce5bc325858d4a57fc4176df6ded600be36646e559d23806c302`. Rollback backup (0.3.5 binary): `/var/backups/shoebill-before-036-20261228-161644/`.
@@ -92,7 +148,7 @@ The regular **`WiFi`** item on the Whisplay desktop (`whisplay-wifi`) is now **o
 | 2. Takeover | BirdNET-Pi's recording and analysis stop; shoebill captures and scores. Old UI still on port 80. | Medium. This is where the unverified parts run for the first time. |
 | 3. Port 80 | Caddy and PHP-FPM stop; shoebill serves on port 80. | Low once stage 2 is stable. |
 
-`deploy/rollback.sh` returns from stage 2 or 3 to the state before stage 2.
+`deploy/rollback.sh` used to return from stage 2 or 3 to the state before stage 2; it is now disabled and refuses to run (see the top Live section).
 
 ## 2. What is verified, and where
 

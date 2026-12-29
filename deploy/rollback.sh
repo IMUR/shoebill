@@ -1,32 +1,17 @@
 #!/usr/bin/env bash
-# Put the device back the way it was before stage 2 (and stage 3).
+# DISABLED — do not hand capture back to BirdNET-Pi.
 #
-# shoebill drops back to web-only on its side port, birds.db goes back to its
-# original journaling, and the BirdNET-Pi services that were running or
-# enabled before are started and enabled again. Detections and clips made by
-# shoebill stay; they are in BirdNET-Pi's own format.
+# This script used to stop Shoebill and re-enable BirdNET-Pi's recording,
+# analysis and PHP services. Since the self-contained cutover (2026-12-28,
+# see the top of docs/HANDOFF.md), BirdNET-Pi's systemd unit symlinks, its
+# PHP-FPM enablement and its legacy Caddy config have been pruned, so
+# restarting them would fail or fight Shoebill for the microphone.
 #
-#   sudo ./rollback.sh
-. "$(dirname "$0")/common.sh"
-need_root
-
-say "Stopping shoebill's capture"
-systemctl stop shoebill 2>/dev/null || true
-if [ -f "$CONFIG" ]; then
-  as_user /usr/local/bin/shoebill set capture.enabled=false worker.enabled=false "server.listen=0.0.0.0:$PORT" --config "$CONFIG"
-  as_user /usr/local/bin/shoebill journal-mode delete --config "$CONFIG" || true
-fi
-
-say "Starting what was running before"
-if [ -f "$STATE_FILE" ]; then
-  while read -r unit _; do
-    restore_service "$unit"
-  done < "$STATE_FILE"
-  mv "$STATE_FILE" "$STATE_FILE.restored"
-else
-  echo "No record of earlier service states at $STATE_FILE; starting nothing."
-fi
-
-systemctl start shoebill 2>/dev/null || true
-say "Rolled back. BirdNET-Pi's services are as they were; shoebill is web-only on port $PORT."
-echo "To remove shoebill altogether: sudo systemctl disable --now shoebill"
+# Rollback is binary or configuration-only — follow the exact steps in the
+# top Live section of docs/HANDOFF.md ("Self-contained paths"). Backups live
+# on the device in /var/backups/shoebill-before-selfcontained-<ts>/.
+cat >&2 <<'MSG'
+deploy/rollback.sh is disabled: it must never hand capture back to BirdNET-Pi.
+Use the binary or config rollback steps in docs/HANDOFF.md (top Live section).
+MSG
+exit 1
