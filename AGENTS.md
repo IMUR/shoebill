@@ -1,6 +1,6 @@
 # Notes for agents working in this repository
 
-Read `docs/HANDOFF.md` first: it says what has been verified, what has not, and the staged plan for the device. `docs/ARCHITECTURE.md` has the rules, schemas, API and worker protocol. `docs/UI-PLAN.md` is the plan and task list for the new UI.
+Read root `HANDOFF.md` first for the current live session state (Shoebill production Pi + Birdcall firmware) and `docs/HANDOFF.md` for detailed deployment history: it says what has been verified, what has not, and the staged plan for the device. `docs/ARCHITECTURE.md` has the rules, schemas, API and worker protocol. `docs/UI-PLAN.md` is the plan and task list for the new UI.
 
 ## Commands
 
