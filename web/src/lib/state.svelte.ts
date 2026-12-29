@@ -75,6 +75,7 @@ export const app = new App();
 // ---- status -----------------------------------------------------------------
 
 export async function refreshStatus() {
+  if (app.signedOut) return;
   try {
     app.status = await get<Status>('/api/status');
     app.offline = '';
@@ -129,13 +130,13 @@ export async function signOut() {
 /** Load what a fresh page loads: the session, then the status. */
 async function startFresh() {
   await checkSession();
-  await refreshStatus();
+  if (!app.signedOut) await refreshStatus();
 }
 
 /** Call once at start-up. Returns a function that undoes it. */
 export function startApp(): () => void {
   startFresh();
-  const timer = setInterval(() => !document.hidden && refreshStatus(), 5000);
+  const timer = setInterval(() => !document.hidden && !app.signedOut && refreshStatus(), 5000);
   const offs = [
     on('settings', refreshStatus),
     on('birds', (e: { sci?: string; state?: BirdState }) => {

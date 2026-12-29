@@ -209,11 +209,14 @@ fn cookie_value(value: &str, secure: bool, days: Option<u64>) -> String {
 
 /// Every request passes through here. A browser without a session, and a
 /// script without the passphrase, gets 401; the UI then shows the sign-in page.
+/// Deliberately NO `WWW-Authenticate` header: sending it makes browsers pop
+/// their native Basic-auth modal on top of the HTML sign-in page (and scripts
+/// that send `Authorization: Basic` explicitly still pass `bearer()` above).
 async fn auth(State(app): S, req: Request, next: Next) -> Response {
     if bearer(&app, &req).is_some() {
         return next.run(req).await;
     }
-    (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Basic realm=\"shoebill\"")], "Login required").into_response()
+    (StatusCode::UNAUTHORIZED, "Login required").into_response()
 }
 
 /// `POST /api/signin`: exchange the name and passphrase for a session cookie.
@@ -1038,14 +1041,18 @@ mod tests {
     #[tokio::test]
     async fn without_a_session_nothing_is_read_but_the_signin_is_reachable() {
         let w = owned("signin-closed");
-        assert_eq!(send(&w, "GET", "/api/status", None, &[]).await.0, StatusCode::UNAUTHORIZED);
+        let (st, hdrs, _) = send(&w, "GET", "/api/status", None, &[]).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        assert!(hdrs.get(header::WWW_AUTHENTICATE).is_none(), "401 must never trigger the browser's native Basic modal");
         // The app shell is public: the sign-in page lives inside it, and it holds no
         // data. Everything that is data answers 401 until signed in.
         let (root, _, body) = send(&w, "GET", "/", None, &[]).await;
         assert_eq!(root, StatusCode::OK);
         assert!(body.is_null() || format!("{body}").is_empty(), "the shell is HTML, not JSON data");
         for path in ["/api/settings", "/api/species", "/api/collection", "/api/activity", "/api/system", "/api/events", "/api/live", "/clips/nothing.mp3"] {
-            assert_eq!(send(&w, "GET", path, None, &[]).await.0, StatusCode::UNAUTHORIZED, "{path}");
+            let (st, hdrs, _) = send(&w, "GET", path, None, &[]).await;
+            assert_eq!(st, StatusCode::UNAUTHORIZED, "{path}");
+            assert!(hdrs.get(header::WWW_AUTHENTICATE).is_none(), "no WWW-Authenticate on {path}");
         }
         // An unknown API path is not silently answered with the shell.
         let (status, _, _) = send(&w, "GET", "/api/does-not-exist", None, &[]).await;
