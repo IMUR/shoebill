@@ -1,8 +1,18 @@
 # Handoff: moving the shoebill device from BirdNET-Pi to this build
 
+## Live device — `0.3.6` (deployed 2026-12-28, 00:16 PST / 16:16 UTC)
+
+**Already deployed: 0.3.6, full mode. This is the production system.** Captures and scores (`arecord` running, Wi-Fi on `Internet Tube` `.136`, `birds.shoes` HTTPS 200). Binary sha256 `f8d9e856d67bce5bc325858d4a57fc4176df6ded600be36646e559d23806c302`. Rollback backup (0.3.5 binary): `/var/backups/shoebill-before-036-20261228-161644/`.
+
+- **Fix: native browser Basic-auth modal over the HTML sign-in page (`0.3.6`).** Shoebill's `auth` middleware (`src/web.rs`) used to send `401` with `WWW-Authenticate: Basic realm="shoebill"`, and `startApp()` polled `/api/status` on load and every 5 s while signed out — so browsers popped their native Basic login modal repeatedly on top of `<Signin />`. Now:
+  - `auth` returns plain `401` with **no `WWW-Authenticate` header** (regression-tested on all protected routes, plus wrong Basic credentials return 401 without it). Scripts sending `Authorization: Basic ...` still work (`bearer()` unchanged; Basic never mints a session cookie).
+  - `web/src/lib/state.svelte.ts`: `refreshStatus()` and its 5 s timer skip when `app.signedOut`, and `startFresh()` only fetches status after a valid session.
+  - `web` rebuilt (`npm run build` type-check + bundle clean), binary rebuilt and deployed over Wi-Fi without radio changes; verified `https://birds.shoes/` is `200` `cache-control: no-cache` serving `assets/index-BVzvJQOQ.js` and `/api/status`, `/api/day`, `/api/events` all return `401` with no `WWW-Authenticate`.
+  - Note: Caddy's legacy `http://` wildcard block on port 80 still has BirdNET-Pi's old `basicauth` (`birdnet` user) for requests with hosts other than `birds.shoes` (e.g. `http://192.168.254.136/`). Opening `http://birds.shoes` or `https://birds.shoes` goes straight to Shoebill without that fallback login.
+
 ## Live device — `0.3.5` and one-button WiFi flow (deployed 2026-12-28, 00:13 PST / 16:13 UTC)
 
-**Already deployed: 0.3.5, full mode. This is the production system.** Captures and scores (`arecord` + worker running, `birds.shoes` HTTPS 200). Binary sha256 `252cd83e5de1eaeaf036424120ff1d36c6d436c1c24ece138b6aae41e63a255a`. Rollback backup (0.3.4 binary and previous WiFi app): `/var/backups/shoebill-before-035-20261228-161255/`.
+**0.3.5 was the production build from 16:13 UTC to 16:16 UTC.** Captures and scores (`arecord` + worker running, `birds.shoes` HTTPS 200). Binary sha256 `252cd83e5de1eaeaf036424120ff1d36c6d436c1c24ece138b6aae41e63a255a`. Rollback backup (0.3.4 binary and previous WiFi app): `/var/backups/shoebill-before-035-20261228-161255/`.
 
 On top of 0.3.4 (everything in the 0.3.4 section below still applies to hotspot plumbing and `wifi.py`):
 - **Join race fixed earlier in `be2a703`:** `wifi.py join` creates candidate profiles with `autoconnect=no` and enables autoconnect only after verifying an IP. Proven 4.0 s join with zero `new-activation` restarts.
