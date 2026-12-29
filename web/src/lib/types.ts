@@ -2,6 +2,8 @@
 // that converts a view adds the ones it needs here (Settings, the device
 // log, the live scores). The typed calls are in ./api/.
 
+import type { SourceOut } from './api/SourceOut';
+
 /** `GET /api/status`, asked every few seconds. */
 export interface Status {
   site: string;
@@ -14,6 +16,7 @@ export interface Status {
   problem: string;
   place: string;
   local_species: number;
+  sources: SourceOut[];
   capture: {
     enabled: boolean;
     ok: boolean;

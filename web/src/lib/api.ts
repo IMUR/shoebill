@@ -91,11 +91,12 @@ export function errorText(e: unknown): string {
  *  - `birds`: a bird's choices changed (here or on another screen), a
  *    detection was deleted, or the local list was rebuilt
  *  - `settings`: settings were saved
+ *  - `source`: a microphone was turned on or off
  *  - `activity`: a line was added to the device log
  *  - `hearing`: the scores for the stretch of audio just checked
  *  - `photo`: a bird photograph and its credit are now available locally
  */
-export type ServerEvent = 'detection' | 'rejection' | 'birds' | 'settings' | 'activity' | 'hearing' | 'photo';
+export type ServerEvent = 'detection' | 'rejection' | 'birds' | 'settings' | 'source' | 'activity' | 'hearing' | 'photo';
 
 let source: EventSource | null = null;
 const listeners = new Map<string, Set<(data: any) => void>>();

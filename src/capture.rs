@@ -19,33 +19,82 @@ pub fn command_line(cfg: &crate::config::Capture) -> String {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Stop {
+    Off,
+    Restart,
+    Ended(String),
+}
+
+fn clear_off_status(app: &App) {
+    let mut st = app.status.lock().unwrap();
+    st.capture_ok = false;
+    st.capture_error.clear();
+    st.last_audio = None;
+    st.level_db = -96.0;
+}
+
 pub async fn run(app: Arc<App>) {
+    let cfg = app.cfg().capture;
+    if !cfg.enabled {
+        return; // capture.enabled=false remains web-only mode.
+    }
+    let line = command_line(&cfg);
+    let channels = cfg.channels as usize;
+    let mut enabled = app.source1_enabled.subscribe();
     loop {
-        let cfg = app.cfg().capture;
-        if !cfg.enabled {
-            return;
+        // Web-only mode never starts this task. In full mode an intentionally
+        // off source waits here, without a child and without failure retries.
+        while !*enabled.borrow_and_update() {
+            clear_off_status(&app);
+            if enabled.changed().await.is_err() {
+                return;
+            }
         }
-        let line = command_line(&cfg);
         tracing::info!("capture: {line}");
-        let result = run_once(&app, &line, cfg.channels as usize).await;
-        {
-            let mut st = app.status.lock().unwrap();
-            st.capture_ok = false;
-            st.capture_error = match &result {
-                Ok(msg) => msg.clone(),
-                Err(e) => e.to_string(),
-            };
-        }
+        let result = run_once(&app, &line, channels, &mut enabled).await;
         match result {
-            Ok(msg) if msg == "restart" => continue,
-            Ok(msg) => tracing::warn!("capture stopped: {msg}"),
-            Err(e) => tracing::warn!("capture failed: {e}"),
+            Ok(Stop::Off) => {
+                clear_off_status(&app);
+                continue;
+            }
+            Ok(Stop::Restart) => continue,
+            Ok(Stop::Ended(msg)) => {
+                // Off may have raced with stdout closing. The latest watch
+                // value wins, so an intentional stop never becomes an error.
+                if !*enabled.borrow_and_update() {
+                    clear_off_status(&app);
+                    continue;
+                }
+                tracing::warn!("capture stopped: {msg}");
+                let mut st = app.status.lock().unwrap();
+                st.capture_ok = false;
+                st.capture_error = msg;
+            }
+            Err(e) => {
+                if !*enabled.borrow_and_update() {
+                    clear_off_status(&app);
+                    continue;
+                }
+                tracing::warn!("capture failed: {e}");
+                let mut st = app.status.lock().unwrap();
+                st.capture_ok = false;
+                st.capture_error = e.to_string();
+            }
         }
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+            _ = enabled.changed() => {}
+        }
     }
 }
 
-async fn run_once(app: &Arc<App>, line: &str, channels: usize) -> anyhow::Result<String> {
+async fn run_once(
+    app: &Arc<App>,
+    line: &str,
+    channels: usize,
+    enabled: &mut tokio::sync::watch::Receiver<bool>,
+) -> anyhow::Result<Stop> {
     let mut child = Command::new("sh")
         .arg("-c")
         .arg(line)
@@ -76,9 +125,19 @@ async fn run_once(app: &Arc<App>, line: &str, channels: usize) -> anyhow::Result
     loop {
         let n = tokio::select! {
             r = out.read(&mut buf) => r?,
+            changed = enabled.changed() => {
+                changed?;
+                if !*enabled.borrow_and_update() {
+                    child.kill().await?;
+                    stderr_task.abort();
+                    return Ok(Stop::Off);
+                }
+                continue;
+            }
             _ = app.restart_capture.notified() => {
-                let _ = child.kill().await;
-                return Ok("restart".into());
+                child.kill().await?;
+                stderr_task.abort();
+                return Ok(Stop::Restart);
             }
         };
         if n == 0 {
@@ -127,7 +186,7 @@ async fn run_once(app: &Arc<App>, line: &str, channels: usize) -> anyhow::Result
     let status = child.wait().await?;
     let stderr = stderr_task.await.unwrap_or_default();
     let last = stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
-    Ok(if last.is_empty() { format!("the capture command ended ({status})") } else { last })
+    Ok(Stop::Ended(if last.is_empty() { format!("the capture command ended ({status})") } else { last }))
 }
 
 /// Halves the sample rate behind a low-pass filter, keeping its state between blocks.
@@ -200,6 +259,56 @@ mod tests {
         d.feed(&high, &mut out);
         let peak = out.chunks_exact(2).skip(100).map(|b| i16::from_le_bytes([b[0], b[1]]).abs()).max().unwrap();
         assert!(peak < 300, "alias peak {peak}");
+    }
+
+    #[tokio::test]
+    async fn rapid_watch_changes_apply_only_the_latest_state() {
+        let w = crate::testkit::empty("capture-watch-latest");
+        {
+            let mut cfg = w.app.cfg.write().unwrap();
+            cfg.capture.enabled = true;
+            cfg.capture.channels = 2;
+            cfg.capture.command = "while true; do dd if=/dev/zero bs=4096 count=1 2>/dev/null; sleep 0.02; done".into();
+        }
+        let task = tokio::spawn(run(w.app.clone()));
+        let wait_for = async |yes: bool| {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let ready = {
+                        let st = w.app.status.lock().unwrap();
+                        if yes { st.capture_ok } else { !st.capture_ok && st.last_audio.is_none() }
+                    };
+                    if ready { return; }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("capture did not follow the source switch");
+        };
+
+        w.app.source1_enabled.send_replace(true);
+        wait_for(true).await;
+        assert!(w.app.ring.lock().unwrap().total > 0);
+
+        // No awaits between sends: the capture task can only observe the
+        // latest value. Off must still stop quietly, never as a child failure.
+        w.app.source1_enabled.send_replace(false);
+        w.app.source1_enabled.send_replace(true);
+        w.app.source1_enabled.send_replace(false);
+        wait_for(false).await;
+        let st = w.app.status.lock().unwrap().clone();
+        assert_eq!(st.capture_error, "");
+        assert!(st.last_audio.is_none());
+        let total = w.app.ring.lock().unwrap().total;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(w.app.ring.lock().unwrap().total, total, "off must stop the writer");
+
+        // On wakes the waiting task immediately and starts a fresh epoch.
+        w.app.source1_enabled.send_replace(true);
+        wait_for(true).await;
+        assert!(w.app.ring.lock().unwrap().total > total);
+        task.abort();
+        let _ = task.await;
     }
 
     #[test]

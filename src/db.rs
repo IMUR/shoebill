@@ -53,6 +53,20 @@ pub struct Detection {
     pub file: String,
 }
 
+/// A microphone as stored locally. This is deliberately not serializable:
+/// capture commands and future pairing secrets must never reach an API response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceRecord {
+    pub id: i64,
+    pub kind: String,
+    pub name: String,
+    pub enabled: bool,
+    pub device: String,
+    pub channels: u16,
+    pub command: String,
+    pub removed: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct NewDetection {
     pub date: String,
@@ -115,6 +129,19 @@ pub struct Day {
 }
 
 const DET_COLS: &str = "rowid, Date, Time, Sci_Name, Com_Name, Confidence, Cutoff, Sens, File_Name";
+
+fn source_row(r: &rusqlite::Row) -> rusqlite::Result<SourceRecord> {
+    Ok(SourceRecord {
+        id: r.get(0)?,
+        kind: r.get(1)?,
+        name: r.get(2)?,
+        enabled: r.get::<_, i64>(3)? != 0,
+        device: r.get(4)?,
+        channels: r.get(5)?,
+        command: r.get(6)?,
+        removed: r.get::<_, i64>(7)? != 0,
+    })
+}
 
 fn det_row(r: &rusqlite::Row) -> rusqlite::Result<Detection> {
     Ok(Detection {
@@ -210,7 +237,22 @@ impl Db {
                detail TEXT NOT NULL DEFAULT '');
              CREATE TABLE IF NOT EXISTS meta (
                key TEXT PRIMARY KEY,
-               value TEXT NOT NULL);",
+               value TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS sources (
+               id INTEGER PRIMARY KEY,
+               kind TEXT NOT NULL,
+               name TEXT NOT NULL,
+               enabled INTEGER NOT NULL DEFAULT 1,
+               device TEXT NOT NULL DEFAULT '',
+               channels INTEGER NOT NULL DEFAULT 2,
+               command TEXT NOT NULL DEFAULT '',
+               removed INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS detection_sources (
+               detection_id INTEGER NOT NULL,
+               source_id INTEGER NOT NULL,
+               confidence REAL NOT NULL,
+               PRIMARY KEY (detection_id, source_id));
+             CREATE INDEX IF NOT EXISTS detection_sources_source ON detection_sources (source_id, detection_id);",
         )?;
         // Columns added after the first release. An older shoebill still reads
         // and writes this table correctly with them present.
@@ -393,6 +435,55 @@ impl Db {
         Ok(())
     }
 
+    // ---- microphones ------------------------------------------------------
+
+    /// Add source 1 once, copying the original capture settings. Later starts
+    /// must not overwrite the name, on/off state or anything else saved here.
+    pub fn ensure_builtin_source(&self, capture: &crate::config::Capture) -> Result<SourceRecord> {
+        let c = self.state.lock().unwrap();
+        c.execute(
+            "INSERT OR IGNORE INTO sources (id, kind, name, enabled, device, channels, command, removed)
+             VALUES (1, 'builtin', 'This device’s microphone', ?1, ?2, ?3, ?4, 0)",
+            params![capture.enabled, capture.device, capture.channels, capture.command],
+        )?;
+        c.query_row(
+            "SELECT id, kind, name, enabled, device, channels, command, removed FROM sources WHERE id = 1",
+            [],
+            source_row,
+        )
+        .map_err(Into::into)
+    }
+
+    /// All sources, including removed ones whose names old detections still need.
+    pub fn sources(&self) -> Result<Vec<SourceRecord>> {
+        let c = self.state.lock().unwrap();
+        let mut st = c.prepare("SELECT id, kind, name, enabled, device, channels, command, removed FROM sources ORDER BY id")?;
+        let rows = st.query_map([], source_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn source(&self, id: i64) -> Result<Option<SourceRecord>> {
+        let c = self.state.lock().unwrap();
+        Ok(c.query_row(
+            "SELECT id, kind, name, enabled, device, channels, command, removed FROM sources WHERE id = ?1",
+            [id],
+            source_row,
+        )
+        .optional()?)
+    }
+
+    /// Change only the on/off state. Removed sources are not brought back.
+    pub fn set_source_enabled(&self, id: i64, enabled: bool) -> Result<bool> {
+        let c = self.state.lock().unwrap();
+        Ok(c.execute("UPDATE sources SET enabled = ?2 WHERE id = ?1 AND removed = 0", params![id, enabled])? > 0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_source_removed_for_test(&self, id: i64, removed: bool) {
+        let c = self.state.lock().unwrap();
+        c.execute("UPDATE sources SET removed = ?2 WHERE id = ?1", params![id, removed]).unwrap();
+    }
+
     // ---- named values -----------------------------------------------------
 
     pub fn meta(&self, key: &str) -> Option<String> {
@@ -470,6 +561,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn source_migration_is_additive_idempotent_and_preserves_choices() {
+        let d = temp();
+        let db = Db::open(&d.join("birds.db"), &d.join("shoebill.db"), true, true).unwrap();
+        let before: Vec<String> = {
+            let c = db.birds.lock().unwrap();
+            let mut st = c.prepare("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name").unwrap();
+            st.query_map([], |r| Ok(format!("{}:{}:{}:{:?}", r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        let capture = crate::config::Capture {
+            enabled: true,
+            device: "garden mic".into(),
+            channels: 1,
+            command: "custom capture".into(),
+        };
+        let first = db.ensure_builtin_source(&capture).unwrap();
+        assert_eq!(first.id, 1);
+        assert_eq!(first.kind, "builtin");
+        assert_eq!(first.name, "This device’s microphone");
+        assert!(first.enabled);
+        assert_eq!((first.device.as_str(), first.channels, first.command.as_str()), ("garden mic", 1, "custom capture"));
+        assert!(db.set_source_enabled(1, false).unwrap());
+        {
+            let c = db.state.lock().unwrap();
+            c.execute("UPDATE sources SET name = 'Patio' WHERE id = 1", []).unwrap();
+            assert_eq!(c.query_row("SELECT COUNT(*) FROM detection_sources", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        }
+        let second = db.ensure_builtin_source(&crate::config::Capture::default()).unwrap();
+        assert_eq!(second.name, "Patio");
+        assert!(!second.enabled, "a restart must preserve the microphone switch");
+        assert_eq!((second.device.as_str(), second.channels, second.command.as_str()), ("garden mic", 1, "custom capture"));
+        assert_eq!(db.sources().unwrap().len(), 1);
+        let after: Vec<String> = {
+            let c = db.birds.lock().unwrap();
+            let mut st = c.prepare("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name").unwrap();
+            st.query_map([], |r| Ok(format!("{}:{}:{}:{:?}", r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        assert_eq!(after, before, "sources must never alter birds.db's schema");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

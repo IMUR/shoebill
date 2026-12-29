@@ -264,6 +264,7 @@ async fn run(args: &Args) -> Result<()> {
     if !db.has_detections_table() {
         bail!("{} has no detections table. In web-only mode shoebill needs an existing BirdNET-Pi database", cfg.paths.birds_db.display());
     }
+    db.ensure_builtin_source(&cfg.capture)?;
     let names = names::Names::load(&cfg.paths.model_dir, &cfg.site.language);
     if names.len() == 0 {
         tracing::warn!("no bird names found in {}: names will be scientific only", cfg.paths.model_dir.display());

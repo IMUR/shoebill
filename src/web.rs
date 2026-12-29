@@ -91,6 +91,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/stats", get(screens::stats))
         .route("/api/detections/{id}", get(screens::detection).delete(delete_detection))
         .route("/api/settings", get(get_settings).put(put_settings))
+        .route("/api/sources", get(screens::sources))
+        .route("/api/sources/{id}", put(screens::set_source))
         .route("/api/credentials", put(credentials))
         .route("/api/location/preview", get(location_preview))
         .route("/api/activity", get(activity))
@@ -354,9 +356,12 @@ async fn status(State(app): S) -> Json<Value> {
         (sp.local.len(), sp.error.clone(), sp.loaded)
     };
     let full = cfg.capture.enabled;
-    let hearing_audio = st.capture_ok && silent_for.map(|s| s < 5).unwrap_or(false);
-    let listening = full && hearing_audio && st.worker_ok && loaded;
-    let problem = if !full {
+    let sources = screens::build_sources(&app).unwrap_or(screens::SourcesOut { sources: Vec::new(), max_sources: 2, struggling: false });
+    let source1_enabled = sources.sources.iter().find(|s| s.id == 1).map(|s| s.enabled).unwrap_or(false);
+    let capture_enabled = full && source1_enabled;
+    let hearing_audio = capture_enabled && st.capture_ok && silent_for.map(|s| s < 5).unwrap_or(false);
+    let listening = hearing_audio && st.worker_ok && loaded;
+    let problem = if !capture_enabled {
         String::new()
     } else if !hearing_audio {
         if st.capture_error.is_empty() { "Waiting for the microphone".to_string() } else { format!("Microphone: {}", st.capture_error) }
@@ -375,13 +380,15 @@ async fn status(State(app): S) -> Json<Value> {
         "problem": problem,
         "place": cfg.location.name,
         "local_species": local,
-        "capture": { "enabled": full, "ok": st.capture_ok, "device": cfg.capture.device, "error": st.capture_error,
-                     "level_db": st.level_db, "silent_seconds": silent_for },
+        "capture": { "enabled": capture_enabled, "ok": capture_enabled && st.capture_ok, "device": cfg.capture.device,
+                     "error": if capture_enabled { st.capture_error } else { String::new() },
+                     "level_db": st.level_db, "silent_seconds": if capture_enabled { silent_for } else { None } },
+        "sources": sources.sources,
         "worker": { "enabled": cfg.worker.enabled, "ok": st.worker_ok, "runtime": st.worker_runtime, "error": st.worker_error,
                     "last_score_ms": st.last_score_ms, "peak_mb": st.worker_peak_mb, "xnnpack": cfg.worker.xnnpack },
         "pipeline": { "last_chunk": st.last_chunk, "chunks": st.chunks, "dropped_chunks": st.dropped_chunks,
                       "chunk_seconds": cfg.detection.chunk_seconds },
-        "live": cfg.live.enabled && full,
+        "live": cfg.live.enabled && capture_enabled,
         "https": app.https.load(std::sync::atomic::Ordering::Relaxed),
         "public_url": cfg.server.public_url,
         "today": app::today(),
@@ -1210,6 +1217,72 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "the owner may ask the setup status");
         // `/done` is public by design: it says only whether a network was joined.
         assert_eq!(send(&w, "GET", "/api/setup/done", None, &[]).await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn source_api_is_authenticated_safe_and_announces_changes() {
+        let w = owned("sources-api");
+        w.app.cfg.write().unwrap().capture.enabled = true;
+        let basic = base64::engine::general_purpose::STANDARD.encode("fella:pancakes");
+        let auth = [("authorization", format!("Basic {basic}"))];
+        assert_eq!(send(&w, "GET", "/api/sources", None, &[]).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(send(&w, "PUT", "/api/sources/1", Some(json!({"enabled":true})), &[]).await.0, StatusCode::UNAUTHORIZED);
+
+        let (status, _, list) = send(&w, "GET", "/api/sources", None, &auth).await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        assert_eq!(list["max_sources"], 2);
+        assert_eq!(list["struggling"], false);
+        assert_eq!(list["sources"].as_array().unwrap().len(), 1);
+        let source = &list["sources"][0];
+        let mut keys: Vec<_> = source.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["enabled", "error", "id", "kind", "level_db", "name", "ok", "removed", "silent_seconds"]);
+        assert_eq!(source["name"], "This device’s microphone");
+        for private in ["device", "channels", "command", "secret", "pairing_secret", "address"] {
+            assert!(source.get(private).is_none(), "private field {private} leaked");
+        }
+
+        let mut events = w.app.bus.subscribe();
+        let (status, _, changed) = send(&w, "PUT", "/api/sources/1", Some(json!({"enabled":true})), &auth).await;
+        assert_eq!(status, StatusCode::OK, "{changed}");
+        assert_eq!(changed["enabled"], true);
+        assert!(*w.app.source1_enabled.borrow());
+        assert!(w.app.db.source(1).unwrap().unwrap().enabled);
+        assert!(w.app.cfg().capture.enabled, "source control must not rewrite global full/web-only mode");
+        let (_, data) = std::iter::from_fn(|| events.try_recv().ok()).find(|(name, _)| name == "source").expect("source SSE");
+        let announced: Value = serde_json::from_str(&data).unwrap();
+        assert_eq!(announced, changed);
+        assert!(announced.get("command").is_none());
+
+        let (status, _, _) = send(&w, "PUT", "/api/sources/999", Some(json!({"enabled":true})), &auth).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _, _) = send(&w, "PUT", "/api/sources/1", Some(json!({"enabled":true,"command":"secret"})), &auth).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        w.app.db.set_source_removed_for_test(1, true);
+        let (status, _, _) = send(&w, "PUT", "/api/sources/1", Some(json!({"enabled":false})), &auth).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn intentional_source_off_is_quiet_in_status() {
+        let w = crate::testkit::empty("sources-off-status");
+        w.app.cfg.write().unwrap().capture.enabled = true;
+        {
+            let mut st = w.app.status.lock().unwrap();
+            st.capture_ok = true;
+            st.capture_error = "old failure".into();
+            st.last_audio = Some(std::time::Instant::now());
+        }
+        let (status, _, body) = send(&w, "GET", "/api/status", None, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["mode"], "full");
+        assert_eq!(body["capture"]["enabled"], false);
+        assert_eq!(body["capture"]["ok"], false);
+        assert_eq!(body["capture"]["error"], "");
+        assert_eq!(body["capture"]["silent_seconds"], Value::Null);
+        assert_eq!(body["sources"][0]["enabled"], false);
+        assert_eq!(body["problem"], "");
+        assert_eq!(body["listening"], false);
     }
 
     #[tokio::test]

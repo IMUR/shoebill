@@ -41,6 +41,7 @@ class App {
   webOnly = $derived(this.status?.mode === 'web-only');
   /** New birds waiting to be confirmed: the number on Collection. */
   queue = $derived(this.status?.queue ?? 0);
+  allOff = $derived(this.status?.mode === 'full' && !this.status.capture.enabled && this.status.sources.length > 0 && this.status.sources.every((s) => !s.enabled));
 
   /**
    * True when the device should be listening and is not: the `!` on Settings.
@@ -48,7 +49,7 @@ class App {
    */
   alert = $derived.by(() => {
     const s = this.status;
-    if (!s || this.offline || s.mode !== 'full' || s.listening) return false;
+    if (!s || this.offline || s.mode !== 'full' || s.listening || !s.capture.enabled || this.allOff) return false;
     return s.capture.error !== '' || s.worker.error !== '' || s.uptime_seconds > 60;
   });
 
@@ -59,6 +60,8 @@ class App {
         ? 'Connecting…'
         : this.status.mode === 'web-only'
           ? 'Showing saved detections'
+          : this.allOff
+            ? 'Nothing is listening'
           : this.status.listening
             ? 'Listening'
             : this.alert
@@ -66,7 +69,7 @@ class App {
               : this.status.problem || 'Starting',
   );
   statusColor = $derived(
-    this.offline || this.alert ? 'var(--red)' : this.status?.listening ? 'var(--teal)' : this.status?.mode === 'web-only' ? 'var(--dim)' : 'var(--amber)',
+    this.offline || this.alert ? 'var(--red)' : this.status?.listening ? 'var(--teal)' : this.status?.mode === 'web-only' || this.allOff ? 'var(--dim)' : 'var(--amber)',
   );
 }
 
@@ -139,6 +142,7 @@ export function startApp(): () => void {
   const timer = setInterval(() => !document.hidden && !app.signedOut && refreshStatus(), 5000);
   const offs = [
     on('settings', refreshStatus),
+    on('source', refreshStatus),
     on('birds', (e: { sci?: string; state?: BirdState }) => {
       if (e?.sci && e.state) app.choices[e.sci] = e.state;
       refreshStatus(); // the queue number may have changed

@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Instant, SystemTime};
-use tokio::sync::{broadcast, Notify};
+use tokio::sync::{broadcast, watch, Notify};
 
 pub const RATE: u64 = 48_000;
 /// The live stream is sent at half the capture rate: enough for a 0-12 kHz picture.
@@ -32,6 +32,8 @@ pub struct App {
     pub species: RwLock<Species>,
     pub worker: OnceLock<worker::Handle>,
     pub restart_capture: Notify,
+    /// Source 1's saved on/off state. Capture follows the latest value.
+    pub source1_enabled: watch::Sender<bool>,
     pub refresh_species: Notify,
     pub last_hearing: Mutex<Option<String>>,
     /// Who may use this device, and the live sessions (see `signin.rs`).
@@ -143,6 +145,8 @@ impl App {
         // Before the config and database move into the struct: the first start
         // copies the file's credentials into the database.
         let signin = crate::signin::Signin::load(&db, &cfg.auth.user, &cfg.auth.password);
+        let source1_enabled = db.source(1).ok().flatten().map(|s| s.enabled).unwrap_or(cfg.capture.enabled);
+        let (source1_enabled, _) = watch::channel(source1_enabled);
         App {
             photos: crate::photos::Cache::new(cfg.paths.data_dir.join("photos")),
             cfg: RwLock::new(cfg),
@@ -156,6 +160,7 @@ impl App {
             species: RwLock::new(Species::default()),
             worker: OnceLock::new(),
             restart_capture: Notify::new(),
+            source1_enabled,
             refresh_species: Notify::new(),
             last_hearing: Mutex::new(None),
             signin,

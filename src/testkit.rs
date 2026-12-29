@@ -78,6 +78,7 @@ pub fn empty_as(tag: &str, user: &str, password: &str) -> World {
     cfg.location.name = "Santa Monica, CA 90402".into();
     seed::write_labels(&cfg.paths.model_dir).unwrap();
     let db = Db::open(&cfg.paths.birds_db, &cfg.shoebill_db(), true, true).unwrap();
+    db.ensure_builtin_source(&cfg.capture).unwrap();
     db.set_meta("queue_since", "2026-12-12").unwrap();
     let names = Names::load(&cfg.paths.model_dir, "en");
     let app = Arc::new(App::new(cfg, dir.join("shoebill.toml"), db, names, false));

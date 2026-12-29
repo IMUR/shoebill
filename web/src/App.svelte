@@ -14,6 +14,7 @@
   import Collection from './views/collection/Collection.svelte';
   import Device from './views/settings/Device.svelte';
   import LocalBirds from './views/settings/LocalBirds.svelte';
+  import Microphones from './views/settings/Microphones.svelte';
   import Settings from './views/settings/Settings.svelte';
   import Signin from './views/Signin.svelte';
   import Species from './views/species/Species.svelte';
@@ -50,9 +51,11 @@
         ? 'Detection'
         : page === 'settings' && sub === 'local-birds'
           ? 'Local birds'
-          : page === 'settings' && sub === 'device'
-            ? 'Device'
-            : (MENU.find((m) => m[0] === route.section)?.[1] ?? ''),
+          : page === 'settings' && sub === 'microphones'
+            ? 'Microphones'
+            : page === 'settings' && sub === 'device'
+              ? 'Device'
+              : (MENU.find((m) => m[0] === route.section)?.[1] ?? ''),
   );
   let place = $derived(app.status?.place ? app.status.place.split(',')[0] : '');
   let statusLine = $derived(place && !app.offline ? `${app.statusText} · ${place}` : app.statusText);
@@ -177,6 +180,9 @@
         <Stats />
       {:else if page === 'settings' && sub === 'local-birds'}
         <LocalBirds />
+      {:else if page === 'settings' && sub === 'microphones'}
+        <BackButton fallback={['settings']} />
+        <Microphones />
       {:else if page === 'settings' && sub === 'device'}
         <BackButton fallback={['settings']} />
         <Device status={app.status} offline={app.offline} />

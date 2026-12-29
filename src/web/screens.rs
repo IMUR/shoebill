@@ -19,7 +19,7 @@
 
 use super::{bad, check_bird, clip_url, kind, valid_date, Api, ApiError, BirdReq, S};
 use crate::app::{self, App};
-use crate::db::{BirdState, Detection, SpeciesSummary};
+use crate::db::{BirdState, Detection, SourceRecord, SpeciesSummary};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
@@ -204,6 +204,97 @@ where
 /// How many new birds are waiting, for the number on the Collection menu item.
 pub(super) async fn queue_count_off_thread(app: Arc<App>) -> u32 {
     tokio::task::spawn_blocking(move || queue_count(&app)).await.unwrap_or(0)
+}
+
+// ---- microphones -------------------------------------------------------------
+
+/// The safe, public view of a source. `SourceRecord` also holds the capture
+/// command (and may later hold secrets); none of those fields cross the API.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+pub struct SourceOut {
+    #[cfg_attr(test, ts(type = "number"))]
+    pub id: i64,
+    pub kind: String,
+    pub name: String,
+    pub enabled: bool,
+    pub ok: bool,
+    pub error: String,
+    pub level_db: f32,
+    pub silent_seconds: Option<u32>,
+    pub removed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+pub struct SourcesOut {
+    pub sources: Vec<SourceOut>,
+    pub max_sources: u8,
+    pub struggling: bool,
+}
+
+pub(super) fn source_out(app: &App, source: &SourceRecord) -> SourceOut {
+    let mut out = SourceOut {
+        id: source.id,
+        kind: source.kind.clone(),
+        name: source.name.clone(),
+        enabled: source.enabled,
+        ok: false,
+        error: String::new(),
+        level_db: -96.0,
+        silent_seconds: None,
+        removed: source.removed,
+    };
+    if source.id == 1 && source.enabled && !source.removed {
+        let st = app.status.lock().unwrap();
+        out.ok = st.capture_ok;
+        out.error = st.capture_error.clone();
+        out.level_db = st.level_db;
+        out.silent_seconds = st.last_audio.map(|t| t.elapsed().as_secs().min(u32::MAX as u64) as u32);
+    }
+    out
+}
+
+pub(super) fn build_sources(app: &App) -> Api<SourcesOut> {
+    let sources = app
+        .db
+        .sources()?
+        .iter()
+        .filter(|s| !s.removed)
+        .map(|s| source_out(app, s))
+        .collect();
+    Ok(SourcesOut { sources, max_sources: 2, struggling: false })
+}
+
+pub(super) async fn sources(State(app): S) -> Api<Json<SourcesOut>> {
+    Ok(Json(build_sources(&app)?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SourceUpdate {
+    enabled: bool,
+}
+
+/// Turn one microphone on or off immediately. Database first, then the
+/// capture watcher, then the announcement to every open screen.
+pub(super) async fn set_source(State(app): S, Path(id): Path<i64>, Json(update): Json<SourceUpdate>) -> Api<Json<SourceOut>> {
+    let Some(source) = app.db.source(id)? else {
+        return Err(not_found("no such microphone"));
+    };
+    if source.removed {
+        return Err(not_found("no such microphone"));
+    }
+    if !app.db.set_source_enabled(id, update.enabled)? {
+        return Err(not_found("no such microphone"));
+    }
+    if id == 1 {
+        app.source1_enabled.send_replace(update.enabled);
+    }
+    let source = app.db.source(id)?.ok_or_else(|| not_found("no such microphone"))?;
+    let out = source_out(&app, &source);
+    app.publish("source", &out);
+    Ok(Json(out))
 }
 
 // ---- Species: the Activity tab -----------------------------------------------

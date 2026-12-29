@@ -212,6 +212,10 @@
     </section>
     <section class="card pad">
       <h2 class="label">Device</h2>
+      <a class="entry" href={href('settings', 'microphones')}>
+        <span class="grow"><strong>Microphones</strong><span class="small muted">This device’s microphone and your birdcalls</span></span>
+        <Icon name="right" color="var(--muted)" />
+      </a>
       <a class="entry" href={href('settings', 'device')}>
         <span class="grow">Activity and device details<span class="small muted">Microphone, memory, storage and recent events</span></span>
         <Icon name="right" color="var(--muted)" />
