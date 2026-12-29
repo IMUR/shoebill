@@ -17,10 +17,13 @@ __pycache__/
 
 # Birdcall ESP32-C5 firmware build artifacts (never commit build outputs or keys)
 birdcall/build/
+birdcall/build-release/
 birdcall/.host-build/
 birdcall/sdkconfig
 birdcall/sdkconfig.old
 birdcall/sdkconfig.key
+birdcall/sdkconfig.release-out
+birdcall/sdkconfig.release-out.old
 birdcall/dependencies.lock
 birdcall/managed_components/
 birdcall/dist/

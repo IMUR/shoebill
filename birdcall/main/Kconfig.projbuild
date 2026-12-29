@@ -1,0 +1,12 @@
+menu "Birdcall"
+
+config BIRDCALL_RELEASE
+    bool "Build production firmware without the USB bench console"
+    default n
+    help
+        Development firmware accepts Wi-Fi and desktop stream setup over USB.
+        Release firmware excludes that console and all bench Wi-Fi streaming
+        code. Both variants use the same signed capture firmware and frozen
+        partition table.
+
+endmenu

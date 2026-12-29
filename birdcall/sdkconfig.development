@@ -1,0 +1,6 @@
+# Development-only S3 bench settings. Never included in birdcall-release.
+CONFIG_BIRDCALL_RELEASE=n
+# The C5 is attached through /dev/ttyACM0 (USB Serial/JTAG). Make it the
+# primary interactive console rather than output-only secondary logging.
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y

@@ -50,8 +50,12 @@ birdcall: ## build signed ESP32-C5 firmware with ESP-IDF (key from BIRDCALL_SIGN
 	@# Remove generated sdkconfig so sdkconfig.defaults edits always apply reproducibly.
 	@rm -f $(BIRDCALL_DIR)/sdkconfig
 	@mkdir -p $(abspath $(BIRDCALL_DIR))/build/.tmp
-	TMPDIR="$(abspath $(BIRDCALL_DIR))/build/.tmp" $(BIRDCALL_IDF_RUN) idf.py -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.key" build
+	TMPDIR="$(abspath $(BIRDCALL_DIR))/build/.tmp" $(BIRDCALL_IDF_RUN) idf.py -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.key;sdkconfig.development" build
 
-birdcall-release: birdcall ## build signed image and write versioned binary + manifest JSON (for `shoebill firmware add`)
-	mkdir -p $(BIRDCALL_DIR)/dist
-	$(BIRDCALL_IDF_RUN) python3 $(abspath $(BIRDCALL_DIR))/tools/pack_release.py "$(abspath $(BIRDCALL_SIGN_KEY))" "$(abspath $(BIRDCALL_DIR))/build/birdcall.bin" "$(abspath $(BIRDCALL_DIR))/dist"
+birdcall-release: ## build signed production image without USB bench code; write versioned binary + manifest JSON
+	@test -f "$(BIRDCALL_SIGN_KEY)" || { echo "missing signing key: $(BIRDCALL_SIGN_KEY) (see birdcall/README.md)"; exit 1; }
+	@printf 'CONFIG_SECURE_BOOT_SIGNING_KEY="%s"\n' "$(abspath $(BIRDCALL_SIGN_KEY))" > $(BIRDCALL_DIR)/sdkconfig.key
+	@rm -f $(BIRDCALL_DIR)/sdkconfig.release-out
+	@mkdir -p $(abspath $(BIRDCALL_DIR))/build-release/.tmp $(BIRDCALL_DIR)/dist
+	TMPDIR="$(abspath $(BIRDCALL_DIR))/build-release/.tmp" $(BIRDCALL_IDF_RUN) idf.py -B build-release -D "SDKCONFIG=sdkconfig.release-out" -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.key;sdkconfig.release" build
+	$(BIRDCALL_IDF_RUN) python3 $(abspath $(BIRDCALL_DIR))/tools/pack_release.py "$(abspath $(BIRDCALL_SIGN_KEY))" "$(abspath $(BIRDCALL_DIR))/build-release/birdcall.bin" "$(abspath $(BIRDCALL_DIR))/dist"

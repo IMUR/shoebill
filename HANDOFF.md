@@ -7,11 +7,11 @@ Written 2026-12-28 evening so a fresh session/agent can continue with **zero pri
 ## 0. TL;DR for the next agent
 
 1. **Shoebill on the Pi is standalone and working.** `0.3.7` is running on `192.168.254.136` (Wi-Fi `Internet Tube`) and reachable over ethernet `192.168.254.128`, listening (`arecord` running), `https://birds.shoes` returning **200**, `shoebill.local` → `.136`. It has **zero BirdNET-Pi runtime dependency** and BirdNET-Pi's old folders have been moved off their live paths into a backup stash (`/var/backups/birdnet-pi-retired-20261228-165902/`). Do **not** delete that stash or `/var/backups/shoebill-before-*` — they are the rollback lifelines.
-2. **Birdcall firmware is scaffolded and verified on bench hardware up to S3.** Branch **`birdcall/m0-scaffold`** is checked out. ESP-IDF **`v6.1` (`fff9895c`)** builds and runs signed C++ firmware on the attached XIAO ESP32-C5 on the frozen two-slot OTA partition layout with **zero eFuse changes**. Filter/framing/protocol/HMAC desktop tests pass (`make birdcall-test`). Raw PDM runs on IDF v6.1 with **stride 2 (384,000 words/s)** confirmed and zero queue overruns — **but data pin GPIO25 reads all zeros (`0.00%` ones) because the IM73D122 mic module isn't wired yet**. Owner will wire it **after dinner**.
-3. **Pause points while owner is at dinner / away:**
-   - **Do not wire or power-cycle the C5 unnecessarily** (currently running clean signed repo bring-up `0.1.0`). Do not run Pi Bluetooth S1/S2 while the owner is away — PRD rule: *S1 and S2 on the Pi with the owner watching*.
-   - Safe unattended work you *can* do on branch in pure host code (without touching Pi or flashing C5): unit-test more edge cases of `birdcall/proto/` codec, draft pure host-testable `link` state machine logic against `birdcall/PROTOCOL.md`, prepare (don't run on Pi) S1 script + rollback in a file for owner-watched run, or write/verify pure Rust link-listener codec tests against `PROTOCOL.md` test vectors locally on `cooperator` (branch only; don't deploy to Pi without owner's go-ahead).
-   - After dinner when owner says mic is connected: run S3 bit-order + capture + clean-tone / 10-minute overrun test (Section 4, Step 1 below), and when owner is watching Pi run S1 & S2 (Step 2).
+2. **Birdcall S3 is complete on branch `birdcall/m0-s3-capture` (checked out).** ESP-IDF **`v6.1` (`fff9895c`)** builds and runs signed C++ firmware on the attached XIAO ESP32-C5 on the frozen two-slot OTA partition layout with **zero eFuse changes**. The IM73D122 is wired: **stride 2, 384,000 raw words/s, 50.35% ones, stable MSB-first**. The full **600.007 s** stream carried **28,800,384 samples** with **zero DMA overruns, ring drops, receiver gaps or late frames**; filter CPU was **11.257%** at 160 MHz. The clean-tone FFT peaked at **999.756 Hz**, **60.661 dB** above median non-harmonic noise, with zero clipping. Exact results and the 5 GHz channel-48 workaround are in `birdcall/README.md` → **S3 hardware results**.
+3. **Next actions:**
+   - **S1 and S2 on the Pi are next, only with the owner present and watching** (Section 4, Step 3): 60 s BLE scan, then GATT/memory probe, with capture continuity and the exact Bluetooth rollback recorded there. Production Shoebill was not changed by S3.
+   - The C5 is left running the signed **release S3 image** (capture active, Wi-Fi/bench USB console excluded). Development firmware is signed too, but its Wi-Fi/stream commands exist only in non-release builds. Do not power-cycle unnecessarily.
+   - After S1/S2: remaining link OTA signature/rollback tests S7/S6, then M1 Shoebill sources. Pure host work can continue on branch without touching Pi hardware.
 
 ---
 
@@ -25,7 +25,8 @@ Two remotes — names are non-obvious (`origin` is NOT GitHub):
 - `gh` CLI is **not installed/authed** on `cooperator`. Push branches and give PR URLs (`https://github.com/IMUR/shoebill/pull/new/<branch>`). Never force-push.
 - Branches right now:
   - `main` = `5ebcbf8` (synced to both remotes, matches Pi source for `0.3.7` + hotspot scan snapshot fix).
-  - **`birdcall/m0-scaffold`** (checked out) = `main` + Birdcall scaffold commit `74f80bc` + this handoff commit. `src/` and Rust code are **untouched** on this branch so far.
+  - `birdcall/m0-scaffold` = `main` + scaffold `74f80bc` + handoff/remote-access documentation through `e3ee962`.
+  - **`birdcall/m0-s3-capture` (checked out)** builds on that scaffold with the real capture task, PSRAM ring, development-only Wi-Fi/serial bench, desktop receiver/FFT tools, separate release build and S3 measurements. `src/` and the Python scoring worker remain untouched.
 
 ### Hard project rules (from `AGENTS.md`, PRD §14, and owner)
 - **`birds.db` keeps BirdNET-Pi's table layout** (`birds.db` is now at `/var/lib/shoebill/birds.db`, schema unchanged). New tables/columns go in `shoebill.db`.
@@ -112,7 +113,7 @@ Two remotes — names are non-obvious (`origin` is NOT GitHub):
 ## 4. Birdcall — decisions, verified measurements and next steps
 
 ### Owner delegation and adopted decisions
-- PRD (`Birdcall PRD satellite microphones for shoebill.md` at repo root, also committed on branch) is **advisory**; owner explicitly told agent to **own this part of the process** ("take the PRD under advisement and you are in a better position to own this part"). Owner is wiring IM73D122 **after dinner**.
+- PRD (`Birdcall PRD satellite microphones for shoebill.md` at repo root, also committed on branch) is **advisory**; owner explicitly told agent to **own this part of the process** ("take the PRD under advisement and you are in a better position to own this part"). Owner wired the IM73D122 on 2026-12-29.
 - Defaults A1–A9 adopted with these recorded choices (`birdcall/README.md` has full deviation log):
   - **Firmware:** C++ on ESP-IDF **pinned to `v6.1` commit `fff9895c`** (not 5.5.x). Rationale: already installed/working on aarch64 host, native `network_provisioning` generation, PDM RX API and `NO_SECURE_BOOT` RSA signing present. FW-2 allows newer IDF if re-verified; PDM stride quirk verified on hardware, bit order to verify once mic connected.
   - Clean project in `birdcall/`, not a BirdNETMic fork, not Rust firmware. Only filter/framing/gain settings borrowed (see `birdcall/THIRD_PARTY.md`).
@@ -165,7 +166,7 @@ source "$IDF_PATH/export.sh" >/dev/null 2>&1
 - C5 chip rev **v1.2**, Base MAC `44:bd:8d:ac:92:24`, flash **8 MiB**, PSRAM heap pool **8,388,608 bytes** (8192K added by ESP-IDF), CPU **160,000,000 Hz** at boot.
 - Signed bring-up `0.1.0` boots on frozen partition `ota_0` (`0x20000`), internal free heap ~341,035 bytes, on-chip HMAC + filter self-check **PASS**.
 - **S7 (partial — proven):** `espefuse summary` **byte-for-byte identical** before and after flashing & booting signed `0.1.0`; `espsecure verify-signature` passes original (`rc=0`) with public key and **rejects 1-byte tampered image** (`rc=2`). Still to prove in S7 via link OTA: altered/unsigned OTA refused by `esp_ota_end` on device and eFuses still unchanged after OTA.
-- **PDM on IDF v6.1:** raw PDM RX at 3.072 MHz (`I2S_PDM_RX_CLK_DEFAULT_CONFIG(3072000)`, `I2S_PDM_RX_SLOT_RAW_FMT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO)`, `slot_mask = I2S_PDM_SLOT_LEFT`, `dma_desc_num = 8`, `dma_frame_num = 1024`, `clk = GPIO_NUM_7`, `din = GPIO_NUM_25`, `clk_inv = false`) compiles with identical macro names as 5.5. Measured **raw arrival `384,000` words/s** (exact 2× plain `192,000`) → **duplicated-word quirk still present on v6.1**, `WordRateDetector` latched `stride=2`, `q_ovf=0`. Data pin read **all zeros (`ones_pct = 0.00%`)** because IM73D122 module isn't wired yet (bit order undecided).
+- **PDM on IDF v6.1:** raw PDM RX at 3.072 MHz (`I2S_PDM_RX_CLK_DEFAULT_CONFIG(3072000)`, `I2S_PDM_RX_SLOT_RAW_FMT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO)`, `slot_mask = I2S_PDM_SLOT_LEFT`, `dma_desc_num = 8`, `dma_frame_num = 1024`, `clk = GPIO_NUM_7`, `din = GPIO_NUM_25`, `clk_inv = false`) compiles with identical macro names as 5.5. Measured **raw arrival `384,000` words/s** (exact 2× plain `192,000`) → **duplicated-word quirk still present on v6.1**, `WordRateDetector` latched `stride=2`, `q_ovf=0`. With the IM73D122 wired, ones density is **50.35%**, bit order is stable **MSB-first**, and the 10-minute S3 stream passed with zero DMA/ring/receiver loss.
 - Host tests pass: filter test (`73.7 dB` SINAD @ -6 dBFS, `39.2 dB` @ -40 dBFS, 0 wrong bit-order cases, < -60 dB alias rejection), framer tests, `pcm_scale` exactness, link codec (1-byte fragmented TCP feeds, unaligned frame offsets — note always decode `int16le` via `decode_s16le_samples`, never cast unaligned `int16_t*`), SHA/HMAC vectors.
 
 ### Important Birdcall coding gotchas to preserve
@@ -177,7 +178,7 @@ source "$IDF_PATH/export.sh" >/dev/null 2>&1
 
 ### Ordered next steps
 
-**Step 1 — After dinner, once owner wires IM73D122 (owner physical step)**
+**Step 1 — DONE 2026-12-29: IM73D122 wired, stride/bit order and signed-firmware restore verified**
 Wiring (also in `birdcall/README.md`): module pin 1 `3.3V`→`3V3`, pin 2 `GND`→`GND`, pin 3 `NC`→unconnected, pin 4 `L/R`→`GND` (left slot), pin 5 `CLOCK`→`D3` (GPIO7), pin 6 `DATA`→`D2` (GPIO25). Strapping note: GPIO7 and GPIO25 are strapping pins — if board fails to boot with module wired, power-cycle cleanly or reseat per PRD §14.
 
 Physical wiring reference for owner (no breadboard needed): saved BirdNETMic's exact diagram of this green round Teyleten IM73D122 breakout at **`~/birdcall-wiring-reference.png`** on `cooperator` (original: `~/.cache/shoebill-bench/birdnetmic-ref/assets/connection-IM73D122.png`). Module has two 3-pin strips: `3.3V`/`GND`/`NC` on one strip (top-to-bottom) and `L/R`/`CLOCK`/`DATA` on the other. Easiest no-breadboard hookup: tiny jumper bridging module `L/R` straight to module `GND` on the module itself, then five wires XIAO↔module (`3V3`↔`3.3V`, `GND`↔`GND`, `D3`↔`CLOCK`, `D2`↔`DATA`, plus module-internal `L/R`↔`GND` = four wires between boards!). On XIAO with USB-C at top: left edge `VBUS` (1st), `GND` (2nd), `3V3` (3rd); right edge `D0` (1st), `D1` (2nd), `D2` (3rd), `D3` (4th) — always confirm by silk label. **Ignore the `HLK-PM01` 5V AC supply drawn in the illustration** — XIAO runs from normal USB-C (`3V3` comes from XIAO). If XIAO/module holes are bare without soldered headers, female Dupont wires won't make reliable contact (DATA reads 0%) — solder headers or wires before testing, and unplug USB-C while wiring.
@@ -205,10 +206,12 @@ PY
 ```
 Good signal signature: `stride=2` (~384k raw words/s), `ones_pct` near **~50%** varying slightly with sound (not 0% or 100%), `order` latches `LSB` or `MSB` (never flapping), `mean_abs`/`peak16` respond to taps or speech near mic, `q_ovf=0`.
 
-**Step 2 — S3 bench capture firmware (can be built on branch `birdcall/m0-s3-capture`)**
+**Step 2 — DONE 2026-12-29: S3 capture firmware and 10-minute / 1 kHz gates passed on branch `birdcall/m0-s3-capture`**
+
+Final code adds `main/capture/`, `main/bench/`, separate development/release configs and build directories, `tools/s3_receiver.py` and `tools/s3_analyze.py`. Full measurements are in `birdcall/README.md` → **S3 hardware results**; recordings/logs are outside git in `~/.cache/shoebill-bench/logs/`. Final release has no bench symbols/command strings. The original implementation procedure below remains as a record; do not rerun it as a pending task.
 Implement clean `capture` module (pure module separation from link/power per FW-61: `capture_start`, `capture_stop`, stats getters for overruns, dropped samples, measured filter CPU share via `esp_timer_get_time()` delta around `pdmsw::process` vs wall chunk time → answers PRD agent Q5 with real hardware CPU % instead of emulator's 10–15%!). Configure Wi-Fi credentials for bench streaming via **development-only USB serial command** (PRD M2 explicitly allows a dev-only USB serial provisioning path **compiled out of release builds** via `#ifndef CONFIG_BIRDCALL_RELEASE` / build flag — make sure release build excludes it; never log Wi-Fi password, FW-31). Stream 10 minutes over Wi-Fi to a desktop listener on `cooperator` (or Pi TCP test receiver on bench port, not production link): S3 pass = **0 DMA overruns over 10 min**, 1 kHz tone shows one clean peak in FFT on receiver, no clicks by ear / spectral glitch check (play a 1 kHz test tone WAV from phone/speaker near mic if available). Record S3 measurements in `birdcall/README.md` or `docs/HANDOFF.md`.
 
-**Step 3 — S1 and S2 on production Pi (ONLY with owner present and watching)**
+**Step 3 — NEXT: S1 and S2 on production Pi (ONLY with owner present and watching)**
 - **Do not run while owner is at dinner.** Rollback pre-written:
   - Baseline state (verified 2026-12-28): `/usr/sbin/rfkill` exists (also `/sbin/rfkill`), `hci0` **Soft blocked: yes**, `bluetooth.service` active/enabled, `bluetoothctl show` `Powered: no` (`PowerState: off-blocked`). Pi Wi-Fi `Internet Tube` `.136` connected, ethernet `.128` plugged.
   - Note `/api/status` requires sign-in (no plaintext owner passphrase in repo) → measure capture continuity without password via `arecord` process continuity (`pgrep -x arecord` PIDs — restart resets PID!), journal warnings/errors (`journalctl -u shoebill`), and read-only SQLite query of `events` table in `/var/lib/shoebill/shoebill.db` for any drop/gap events (`file:...?mode=ro`). If owner provides session cookie for S1, read `dropped_chunks` from `/api/status` too.

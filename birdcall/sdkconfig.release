@@ -1,0 +1,4 @@
+# Production image: no USB Wi-Fi provisioning or bench streaming code.
+CONFIG_BIRDCALL_RELEASE=y
+CONFIG_ESP_CONSOLE_UART_DEFAULT=y
+CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG=y
