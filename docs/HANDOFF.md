@@ -1,0 +1,335 @@
+# Handoff: moving the shoebill device from BirdNET-Pi to this build
+
+## Live device — `0.3.5` and one-button WiFi flow (deployed 2026-12-28, 00:13 PST / 16:13 UTC)
+
+**Already deployed: 0.3.5, full mode. This is the production system.** Captures and scores (`arecord` + worker running, `birds.shoes` HTTPS 200). Binary sha256 `252cd83e5de1eaeaf036424120ff1d36c6d436c1c24ece138b6aae41e63a255a`. Rollback backup (0.3.4 binary and previous WiFi app): `/var/backups/shoebill-before-035-20261228-161255/`.
+
+On top of 0.3.4 (everything in the 0.3.4 section below still applies to hotspot plumbing and `wifi.py`):
+- **Join race fixed earlier in `be2a703`:** `wifi.py join` creates candidate profiles with `autoconnect=no` and enables autoconnect only after verifying an IP. Proven 4.0 s join with zero `new-activation` restarts.
+- **Target-locked hotspot setup (`src/setup.rs`, `web/setup/`):** `POST /api/setup/start` accepts optional `{"ssid": "...", "protected": true|false}`. When a target SSID is set, `Session.target` locks setup to it: `GET /api/setup/target` (on the portal router) tells the page the target, the page opens **directly on that network's password field** (no scan list, no back link; retry returns to the same password box), and `POST /api/setup/join` on the portal **returns `403` for any other SSID**. Starting while already active updates the target if given. `status_api` also reports `target_ssid`. Without a target, the page shows the network scan list as before.
+- **Built-in `WiFi` screen model (`deploy/wifi_app.py`, installed at `~/Whisplay/daemon/internal_apps/wifi_app.py`):**
+  - Main list = `Back`, `Hotspot setup`, then **registered (saved) networks only** (saved profiles from NetworkManager, enriched with scan signal/IP; saved networks not currently in range still appear with `Saved · not in range` so they can be joined or forgotten). Non-saved scan results never appear on the main list.
+  - Saved network → `Back` / `Join` (pre-selected when not active; uses stored password via helper `connect UUID`) / `Forget`. Already-connected saved network → `Back` / `Forget` (Back pre-selected).
+  - **Forget removes the SSID from the in-memory list immediately**, before the helper call, and keeps it off on the refresh (`skip_ssids`), so the SSID visibly leaves the list.
+  - **`Hotspot setup`** opens an `Available Wi-Fi` screen (`Back`, `Not listed?`, then a fresh scan of nearby SSIDs excluding our own `shoebill` hotspot). Picking an available network starts hotspot with `{"ssid", "protected"}` (locked target); `Not listed?` starts hotspot without a target (phone picks from scan list — for hidden SSIDs). Hotspot screen shows `Code: <8 digits>` and `Wi-Fi pw for: <target>` in the status box; its `Stop hotspot` row stops it and returns to main list.
+  - `cargo test`: 96 pass. Deployed while Pi was reachable over Wi-Fi only (ethernet unplugged) with no radio switch; unit checks and live `app.launch`/`app.exit.request` passed. Target-locked flow on a real phone from the screen is next to verify.
+
+## Live device — Wi-Fi setup fixes deployed 2026-12-27, 21:35 PST (`0.3.4`)
+
+**0.3.4 was the production build from 2026-12-27 21:35 PST until 0.3.5.** (Captures and scores normally; `birds.shoes` HTTPS 200, Caddy unchanged in production role.)
+
+- **Rollback for 0.3.4:** `/var/backups/shoebill-before-034-20261227-211442/` holds the previous 0.3.3 binary, old `wifi.py` helper, wrapper, Caddyfile, screen app and config. Restore binary to `/usr/local/bin/shoebill` and `systemctl restart shoebill` to revert just the app.
+- **Hotspot setup now works without Caddy and without touching a live AP.** Two earlier configurations failed association for real clients: bare `key-mgmt=wpa-psk` without `proto` gave `wpa_supplicant` `key_mgmt=NONE` (WPA1/open), and `proto=rsn` with default PMF gave `key_mgmt=WPA-PSK WPA-PSK-SHA256 SAE` + `ieee80211w=3` where clients timed out associating on this `brcmfmac` chip. The working profile uses `proto=rsn`, `pairwise/group=ccmp` **and `pmf=disable`**: NM 1.52 then sends `key_mgmt=WPA-PSK WPA-PSK-SHA256` (no SAE) and `ieee80211w=0`. Password is the 8-digit code on the screen, no spaces.
+- **Portal plumbing lives in the helper and `src/setup.rs`, not Caddy or hand-placed files.** `/etc/caddy/Caddyfile` is back to the clean production config (no portal block; Caddy is not involved on the hotspot). `deploy/wifi.py` (`/usr/local/lib/shoebill-wifi.py`) writes `/etc/NetworkManager/dnsmasq-shared.d/shoebill-captive.conf` (`address=/#/10.99.99.1`, read only by NM's shared-mode dnsmasq) and maintains an isolated nftables table `inet shoebill-setup` redirecting TCP port 80 arriving on `wlan0` to the portal on `10.99.99.1:8091` (only bound on that address). Every Host header reaches the page, so iOS and Android probes never fall into legacy `basicauth`. `wifi.py` removes that nft table on `stop` and at the start of `join`.
+- **Radio safety rules in `wifi.py`:**
+  - An `flock` (`/run/shoebill-wifi.lock`) serializes `hotspot`/`join`/`stop` so two helper processes never transition NetworkManager at once.
+  - Never modify or bounce a live hotspot profile; bring client Wi-Fi down once, build profile fresh, bring it up once.
+  - `scan` uses `nmcli device wifi list --rescan no` (cached list, ~0.6 s, no `brcmf_escan_timeout` firmware stalls).
+  - `stop()` brings down Wi-Fi connections, explicitly brings up the highest-priority **client-mode** registered profile (`registered_clients` excludes AP-mode profiles), and returns the address. Manual `connection down` blocks NM autoconnect on that connection, so `stop` must `up` it explicitly.
+  - `join()` creates the candidate client profile with **`connection.autoconnect=no`** and brings it up **once** after the hotspot is fully down (plus a 2 s AP→STA firmware settle). It only flips `connection.autoconnect=yes` after an IP is verified. Previously the profile had `autoconnect=yes`, so NM's autoconnect started joining the moment the hotspot dropped and our explicit `nmcli connection up` 1.5 s later **canceled its 4-way handshake** (`reason 'new-activation'`) and restarted it. With the race removed, joining `Internet Tube` through the real portal `/api/setup/join` path (from zero saved Wi-Fi after boot) completes in **~4.0 s** with zero `new-activation` restarts and `/api/setup/done` reporting `joined:true`.
+  - Failed `join` deletes only the failed new profile and brings the hotspot back with the **same** code and the nft redirect restored.
+- **`src/setup.rs` state is explicit and in-memory** (`hotspot` / `joining` / `failed` / `joined` / `ended`), never read from `recent_events`. `end()` is idempotent, serialized with `join` on one radio mutex, and awaits teardown in its own spawned task so a disconnecting caller cannot abort it. `/api/setup/done` exists on **both** the main router and the portal router, with `Access-Control-Allow-Origin: *` and `Cache-Control: no-store`. `web/setup/setup.js` polls both relative `/api/setup/done` (on the hotspot) and `https://birds.shoes/api/setup/done` (once the phone reaches home Wi-Fi). Page calls `loadNetworks()` on load (previously never called, list started blank).
+- **Screen app** (`deploy/whisplay-wifi-setup.py` → `~/.whisplay-daemon/app/shoebill-wifi-setup.py`, mode 0755 `birdnet:birdnet`): long-press exit, focus revocation and `SIGTERM` now call `POST /api/setup/stop` and show `Turning the hotspot off…` until teardown returns (up to 45 s), so the hotspot and server session do not outlive the screen. Shows `Joining your Wi-Fi…` while a join attempt is in flight; tolerates up to 4 failed status polls before leaving; if another app holds the screen it asks the daemon (`app.exit.request`) for it to leave.
+- **Verified on 0.3.4 (no phone used yet):**
+  - `cargo test`: 95 pass.
+  - Independent Wi-Fi client (`cooperator` `brcmfmac` `wlan0`, plain `key-mgmt=wpa-psk` profile, default client PMF) joined `shoebill` in ~7 s and got DHCP `10.99.99.120`. Portal `GET /` returned 200 HTML for `captive.apple.com` and arbitrary hosts; `/generate_204` with `Host: www.google.com` returned `303` to `http://10.99.99.1/`; `/api/setup/scan` returned networks in 0.66 s with zero new `brcmf_escan_timeout`; `/api/setup/done` returned JSON.
+  - Join to a nonexistent SSID failed cleanly in ~14 s and brought the hotspot back in ~18 s total with the **same code** and `/api/setup/done` `state:"failed", retry:true`; client rejoined with the same code in 5.6 s.
+  - Whisplay daemon `app.launch` (`shoebill-wifi-setup`) acquired the screen and started hotspot in 6.2 s; `app.exit.request` (same callback as long-press) stopped hotspot and returned `wlan0` to `Internet Tube` (`.136`), with server `active:false` and foreground released.
+- **Not yet verified on 0.3.4:** a physical button long-press (tested via daemon `app.exit.request`, same `on_exit_request` callback) and **an iOS phone joining with the screen's code, the captive sheet popping up by itself, picking Internet Tube and completing the handoff**. Radio has worked cleanly in all tests since 21:27 PST without a reboot.
+
+### Built-in Whisplay `WiFi` page replaced (2026-12-27, 22:35 PST)
+
+The regular **`WiFi`** item on the Whisplay desktop (`whisplay-wifi`) is now **our one-button Wi-Fi app** (`deploy/wifi_app.py` → `/home/birdnet/Whisplay/daemon/internal_apps/wifi_app.py`, owner `birdnet:birdnet`, mode 0664). It replaces `WifiInternalApp` in place: `manager.py` and `whisplay_daemon.py` are unmodified. It only ever renders `kind: "list"` views (short click = next row, long press = select) and never enters the password keyboard:
+
+- Main list: `Back`, `Hotspot setup`, then nearby networks (active first, then signal; our own `shoebill` SSID is hidden). Never scans in AP mode (`--rescan` is never forced while hotspot is up).
+- Saved network → **Join** (uses stored password via helper `connect UUID`, never asks again; pre-selected) or **Forget** (deletes profile by UUID via helper `forget UUID`; never pre-selected). Already-connected network offers `Back` / `Forget`.
+- Open network → **Join** directly with empty password.
+- New protected network → **Join with phone**: starts the hotspot via `/api/setup/start` and shows `Code: <8 digits>` on the native WiFi page; hotspot screen's `Stop hotspot` row (or a single long press on it) stops it via `/api/setup/stop` and refreshes the list. If a hotspot session is already running when WiFi opens, it opens straight to the code screen.
+- `wifi.py` gained `connect UUID` (join an existing client profile using stored key) and `forget UUID` (delete client profile by UUID); both reject non-Wi-Fi and AP-mode profiles and run under `flock`. `join()` only restores the hotspot on failure when a hotspot was already running (`was_hotspot`); otherwise it calls `stop()`.
+- **Separate `Wi-Fi Setup` desktop entry stashed** (moved to `~/.whisplay-daemon/app-removed-20261227-223158/`) so there is one WiFi item on the menu. To restore it, move `shoebill-wifi-setup.py` and `.json` back into `~/.whisplay-daemon/app/` and restart `whisplay-daemon`.
+- **Revert to vendor `wifi_app.py`:** copy `/var/backups/shoebill-wifiapp-20261227-223158/wifi_app.py.vendor-orig` back to `~/Whisplay/daemon/internal_apps/wifi_app.py` (or `git checkout -- daemon/internal_apps/wifi_app.py` in `~/Whisplay`) and `sudo systemctl restart whisplay-daemon`.
+- **Verified on device:** unit checks on `WifiInternalApp` with stubbed server/helper (all row sets, default selections, never `keyboard` view, connect/forget helper calls, hotspot code and stop flow); real un-stubbed `activate()` + scan populated `Internet Tube` as connected and released `busy`; helper `connect`/`forget` refused ethernet UUIDs and `connect` on already-connected `Internet Tube` returned OK without bouncing; daemon restarted cleanly and `app.launch` → `app.exit.request` on `whisplay-wifi` entered/left foreground with zero `AttributeError`.
+- **Not yet verified:** walking these screens by hand on the physical button and the `Forget` → zero-Wi-Fi → re-add via hotspot sequence. Also note `birdnet` has passwordless sudo on this Pi (`(ALL) NOPASSWD: ALL` in sudoers); the helper calls explicitly use `sudo -n` with its own allow-list path.
+
+## Live device — 2026-12-25, 03:40 PST (superseded by 0.3.3 and 0.3.4 above; kept as record)
+
+**0.3.2, full mode was the production build as of 2026-12-25.** GitHub `IMUR/shoebill` `main` is the source of truth and holds exactly the deployed code; the staging branches were merged into it by fast-forward and deleted. **Live test, 2026-12-25 05:15:** four minutes of test audio produced 22 saved detections of 16 species, every one with its recording; 15 of the 16 photographs were fetched by the device on first sight of the bird; two non-local species (Swinhoe's White-eye at 0.978, Tropical Mockingbird) were heard and correctly not saved; zero dropped chunks, zero restarts, 1 h 47 m uptime. The original migration plan below describes the Dec 17 starting point, **not** the current installation. Do not rerun stages 1–3 on this device.
+
+- `https://birds.shoes` → Caddy → Shoebill on `127.0.0.1:8090`. HTTP for that hostname redirects to HTTPS. Caddy sets `Secure` on the session cookie. Keep Caddy running: native TLS is off. The old generic HTTP site remains as a fallback. Do not use the original stage 3 script: it would stop HTTPS.
+- Shoebill owns capture and scoring; XNNPACK is off. Keep the revised `deploy/shoebill.service`: ordering it after Whisplay warmup caused systemd to drop the start job at boot. The corrected unit passed a reboot with 0.2.0 and was left unchanged since. Before the 0.3.2 upgrade: 374 chunks, zero drops, no service restarts.
+- Built natively on `crtr` (aarch64, glibc 2.41, same as Pi): `cd web && npm ci && npm run build`, then `cargo build --release --locked` from the repo root. After a version bump, run `cargo update -p shoebill` first or `--locked` refuses to build and the old binary stays in `target/release`. `dist/shoebill-aarch64-0.3.2` and `/usr/local/bin/shoebill` both SHA-256 `ca0adbfb13bff99e5f8b244071833bd14c791f3dbc8fc338b5ca587417d4264f`. The original `~/shoebill-deploy` bundle is older.
+- 77 Rust tests passed. On the real device after the upgrade: all eight detections retained, clip playback over HTTPS, both species photographed from the device's own cache, and the bird card measured at 390 and 1280 px. Listening resumed in 10.2 s; after warm-up 3.39 s per 15 s chunk, worker peak 200.9 MB, 114 MiB available, 36 MiB swap. Still check a fresh bird detection, the recipient's phone/network, longer operation and certificate renewal through Caddy.
+- **0.3.2 changes only the bird card** (`web/src/views/collection/BirdCard.svelte`, plus `Card` now accepts a `class`). The photograph sits in a square: 112 px on a phone beside the names, then three equal buttons (Favorite, Ignore, Seen); 320 px in a left rail on a desktop at the existing 860 px breakpoint, with the names and the two cards to its right at 12 px gaps, the pair centred. Seen always reads "Seen", exposes `aria-pressed`, and when on has an amber border and text on a dark amber ground. Unignore takes Ignore's slot so the row keeps its shape. The silhouette sits in the square when there is no photo.
+- **Photographs (0.3.1, UI plan task 9).** `src/photos.rs`: `GET /api/birds/photo?sci=` serves the saved picture, `&credit=1` the saved credit, `202` when a lookup was started and `204` when there is none yet; the `photo` event on `/api/events` announces a saved picture. Lookups use `curl` to Wikipedia and Commons only, one at a time, 6 s budget, 1 MB cap, 15-minute back-off after a miss. A photo is accepted when it has a licence; a missing author is shown as "Wikimedia Commons". Nothing in the capture or scoring path changed.
+- **Binary rollback only:** the Pi's root-only `/var/backups/shoebill-before-032-20261225-033333-az2l2dq8/` holds 0.3.1 (executable, unit, config, Caddyfile, verified SQLite snapshots); `/var/backups/shoebill-before-031-20261225-015941-yne9msoq/` holds 0.3.0; `/var/backups/shoebill-before-030-20261224-233407-9a0nxcjo/` holds 0.2.0. Install the wanted `shoebill` over `/usr/local/bin/shoebill` (0755) and restart `shoebill` to revert the app. Leave live databases and `/var/lib/shoebill/photos` in place; both are additive. Do not use `deploy/rollback.sh` for a UI rollback: it hands capture back to BirdNET-Pi.
+- **Upgrade scripts:** restart the service immediately after replacing the binary. The 0.3.1 attempt rolled back on its own because the script did not, and the readiness wait timed out against the still-running old version.
+
+## 1. Summary
+
+**Status (2026-12-25): done, and this is the production system.** All three stages below were carried out on the device, in order, and verified. Shoebill owns capture, scoring, storage, the API, the UI and HTTPS; BirdNET-Pi's recording, analysis, livestream, Icecast, PHP and sox are stopped. Sections 5 to 8 are kept as the record of how each step was done and what it measured: **they are not a to-do list, and must not be rerun on this device.** Section 2 says what is verified where. What remains is in "Decisions waiting for Fella".
+
+**Goal.** Replace the BirdNET-Pi installation on shoebill (Raspberry Pi Zero 2 W, PiSugar Whisplay, Raspberry Pi OS Trixie arm64) with this build: one Rust server that owns capture, decisions, storage, the API and the new UI, plus a small Python worker that only scores audio.
+
+**What is kept from BirdNET-Pi:** its Python environment (`~/BirdNET-Pi/birdnet`), its model folder (`~/BirdNET-Pi/model`), its database file and clip folder (used in place, same formats), and `ffmpeg`, `arecord`, `curl`.
+
+**What is replaced:** `birdnet_recording`, `birdnet_analysis`, `livestream`, Icecast, Caddy, PHP-FPM, the PHP pages, sox spectrograms, `birdnet.conf` and the three species list files.
+
+**How.** In stages, each reversible, each with a check:
+
+| Stage | What changes on the device | Risk |
+|---|---|---|
+| 1. Frontend only | shoebill runs beside BirdNET-Pi on port 8090 and reads its database. Nothing of BirdNET-Pi's is touched. | Low. Can be done right away. |
+| 2. Takeover | BirdNET-Pi's recording and analysis stop; shoebill captures and scores. Old UI still on port 80. | Medium. This is where the unverified parts run for the first time. |
+| 3. Port 80 | Caddy and PHP-FPM stop; shoebill serves on port 80. | Low once stage 2 is stable. |
+
+`deploy/rollback.sh` returns from stage 2 or 3 to the state before stage 2.
+
+## 2. What is verified, and where
+
+All of this was run on Linux x86_64 with the snapshot's model files, sample database and test recordings.
+
+| Check | Result |
+|---|---|
+| Worker scores vs BirdNET-Pi | Same values as upstream's own test expects for `tests/testdata/Pica pica_30s.wav`: 0.912, 0.9316, 0.8857. Identical with XNNPACK off. |
+| Location list | 246 species at 34.0349, -118.503, week 51, threshold 0.03, model version 1. Matches an earlier run of BirdNET-Pi's own model code on aarch64. |
+| Whole pipeline with a stand-in microphone | `ffmpeg` played `known-bird-magpie-audible.wav` in real time as stereo PCM in place of `arecord`. Chunks were scored, Eurasian Magpie was rejected as not expected and logged with the reason; after Unignore the next chunks were kept, rows landed in `birds.db` in the old layout, 6 s mp3 and wav clips were written and played back. |
+| API, live events, live audio, login | Exercised with curl and a WebSocket client: Basic auth, session cookie, 401 without either, clip Range requests. |
+| UI | Headless Chrome at 390×844 and 1280×860: all four tabs, star / ignore / add a bird / undo, day view, clip spectrogram and playback, live spectrogram, settings save, the leave-without-saving dialog. No console errors. |
+| Web-only against the sample database | `birds.db` was byte-identical afterwards and its journal mode unchanged. |
+| `import-birdnet` | Run on the snapshot's `birdnet.conf` (paths rewritten) with a test exclude list. |
+| Notifications | Posted to a local HTTP listener; the per-bird gap was respected. |
+| Unit tests | 20 pass (`cargo test`): rules, ring buffer, rate halving filter, config, import, databases, HTTPS redirect targets. |
+| aarch64 binary | Cross-compiled, static (musl), 5.8 MB with HTTPS. Run in web-only mode on `crtr` (Debian trixie aarch64); see section 4. |
+
+### Not verified: needs the Pi
+
+1. **`arecord` on `whisplaysound` feeding shoebill.** The command is the one BirdNET-Pi uses, writing raw PCM to stdout instead of files: `arecord -q -D whisplaysound -f S16_LE -c 2 -r 48000 -t raw`.
+2. **The worker under `tflite_runtime` 2.17.1 on Python 3.13.** It was run under `ai_edge_litert`. It uses only `Interpreter(model_path=…)`, `allocate_tensors`, `get_input_details`, `set_tensor`, `invoke`, `get_tensor`. Turning XNNPACK off additionally needs `OpResolverType.BUILTIN_WITHOUT_DEFAULT_DELEGATES` and the `experimental_op_resolver_type` argument. If the Pi's runtime lacks either, `shoebill check` and the self-test now **fail** rather than carry on with XNNPACK on (since 0.1.1).
+3. **Memory.** This is the main risk. On x86 the worker's resident memory was about 35 MB after start, 170 MB with the main model loaded and **330 MB after the first score**; with `worker.xnnpack = false` it peaked near 190 MB and scored about 30% slower. The Pi has about 415 MiB. BirdNET-Pi's analysis process loads the same models the same way (plus librosa), so the worker should be no larger than what runs today, but that is an inference, not a measurement. `deploy/measure-worker.sh` gets the real numbers on the Pi before stage 2 (section 6). shoebill itself used 10 MB web-only and 16 MB in full mode.
+4. **Speed on the Zero.** BirdNET-Pi took 2.8 to 3.3 s per 15 s chunk. The worker should be similar or faster (no file read, no resampling).
+5. **The deploy scripts**, including `measure-worker.sh`. Syntax-checked and linted only.
+6. **Long runs:** behaviour over hours, after the microphone stalls, across midnight and across a reboot.
+7. **Browsers other than Chrome.** Safari on iOS in particular has not been tried.
+
+### Not built in this cut
+
+- **Opus.** The live stream is uncompressed 16-bit mono at 24 kHz (about 384 kbit/s) over a WebSocket. Fine on a LAN; no encoder load on the Pi.
+- **Reading ALSA directly from Rust.** `arecord` is still the reader, as a child process. There is one read of the microphone either way.
+- **The map picker.** Settings has place name, coordinates and "Use current location". Browsers only share a location with HTTPS pages, so the button appears only there; section 8 sets HTTPS up.
+- **Whisplay LCD and button.**
+- Bird photos, BirdWeather, RTSP sources, Apprise (replaced by one ntfy/webhook URL), weekly report, species pages and charts, changing the password or language in the UI, backup/restore, update, reboot and shutdown buttons.
+- **Disk purge.** BirdNET-Pi deletes old clips when the disk fills; shoebill does not. The card is 470 GB and 2% used, so this is not urgent, but it is a gap.
+- **PNG spectrograms.** Not written. The old UI will show a broken image for detections made by shoebill.
+- A way to see below-cutoff hits later. They appear in the Live tab as they happen and are not stored.
+
+## 3. Facts about the device (from the snapshot, 2026-12-17)
+
+- Host `shoebill`, user `birdnet`, LAN address `192.168.254.136` at export. Admin path used so far: `crtr` → SSH to `drtr` → router forwarding → shoebill; the SSH config is on `drtr` at `/home/drtr/birdnet-experiment/ssh_config`.
+- BirdNET-Pi at `/home/birdnet/BirdNET-Pi`, config `/etc/birdnet/birdnet.conf`, clips under `/home/birdnet/BirdSongs/Extracted`.
+- Services at export: `birdnet_recording` and `birdnet_analysis` running but **not enabled at boot**; `caddy` and `icecast2` running and enabled; the optional ones off.
+- Ports in use or reserved by BirdNET-Pi: 80 (Caddy), 8000 (Icecast), 8080 (log viewer), 8501, 8888. shoebill defaults to **8090**.
+- `whisplaysound` is an ALSA `plug` over `dsnoop`, so two programs can read the microphone at once.
+- Memory at export: 301 of 415 MiB used, 288 MiB of zram swap used.
+- A recovery backup exists on `drtr` at `/home/drtr/backups/zerouter-birdnet-20261217/`. Do not modify it.
+
+## 4. Build and copy
+
+On any machine with Rust and Node 22 (see README):
+
+```sh
+make test
+make pi          # target/aarch64-unknown-linux-musl/release/shoebill, static
+```
+
+`make pi` needs `cargo-zigbuild` and the musl target. Without them, a native build on an aarch64 Linux machine whose glibc is no newer than the Pi's should also work: `crtr` is Debian trixie aarch64 like the Pi and has cargo and node, so `make build` there gives `target/release/shoebill`. That native build has not been tried.
+
+Copy to the Pi: the binary and the `deploy/` folder.
+
+```sh
+scp target/aarch64-unknown-linux-musl/release/shoebill deploy/* birdnet@shoebill:shoebill-deploy/
+```
+
+**Prebuilt binaries** are on `crtr` in `~/prj/shoebill/dist/`. They are not tracked in git; rebuild after any change.
+
+| File | Version | sha256 | Run on aarch64? |
+|---|---|---|---|
+| `shoebill-aarch64-0.2.0` | 0.2.0 (adds HTTPS, section 8) | `97cf4adfa5fe8c62c8f23ce6b8f3593ab505f0a03e965db0e9ee60a4b4276ec6` | Yes, web-only on `crtr`, over HTTPS with a self-signed certificate: `check`, login, API, redirect, using 16 MB |
+| `shoebill-aarch64-0.1.1` | 0.1.1 (adds `selftest`, the XNNPACK check, worker peak memory) | `81a1209a41c7b262d79459a406c7344d8c5edfff44bcbdd879b1f7eebb4f3c93` | Yes, web-only on `crtr`: `version`, `check`, API and UI |
+| `shoebill-aarch64` | 0.1.0, commit `7b14b1f` | `778e747406f94664616a96231e84e583444dc9b3ba963c31fc458e8aa0d51e4e` | Yes, web-only on `crtr`: `version`, `check`, API, UI and a clip, using 15 MB |
+
+None has been run in full mode on aarch64. `measure-worker.sh` and stage 2's parity gate need 0.1.1 or later; HTTPS needs 0.2.0. To move an installed device to a newer binary: `sudo install -m 0755 shoebill-aarch64-0.2.0 /usr/local/bin/shoebill && sudo systemctl restart shoebill`; the config file carries over.
+
+## 5. Stage 1: frontend only (done 2026-12-17)
+
+**What it does.** Installs the binary, builds `/etc/shoebill/shoebill.toml` from `birdnet.conf` in web-only mode, and starts `shoebill.service` on port 8090. shoebill opens BirdNET-Pi's `birds.db` and clip folder for reading. It does not start Python, does not open the microphone, and does not change the database's journal mode. The web login is copied from `CADDY_PWD`.
+
+```sh
+ssh birdnet@shoebill
+cd shoebill-deploy && sudo ./stage1-web-only.sh ./shoebill
+```
+
+**Check.**
+
+- `shoebill check --config /etc/shoebill/shoebill.toml` prints only PASS lines (a WARN about a missing password is acceptable if none was set).
+- `http://shoebill.local:8090/` loads; Today shows the same detections as the old UI; a detection opens, draws its spectrogram and plays.
+- New detections made by BirdNET-Pi show up under Today within about 15 seconds (in web-only mode the page looks again on a timer, since nothing announces new rows).
+- `systemctl is-active birdnet_recording birdnet_analysis caddy` is unchanged.
+
+**Limits in this stage, by design.**
+
+- Star, ignore and add are stored in shoebill's own database and shape the new UI only. They do not change what BirdNET-Pi saves. To make them count, set `shoebill set legacy.birdnet_dir=/home/birdnet/BirdNET-Pi` and restart: shoebill then rewrites BirdNET-Pi's `exclude_species_list.txt` and `whitelist_species_list.txt` on every change. That overwrites those two files; they are empty on this device today.
+- The Ignored tab lists only birds ignored in the new UI. BirdNET-Pi does not record what it drops.
+- The Live tab says it is unavailable.
+- **Delete this detection** does remove the row and its clip from BirdNET-Pi's database and clip folder. It is the one action in this stage that changes BirdNET-Pi's data, and only when someone taps it and confirms.
+- Settings are saved to `shoebill.toml` but only matter from stage 2 on. The page says so.
+- Pins ("on your area list") do not show, because the location list comes from the worker, which is off. If memory allows, `shoebill set worker.enabled=true` turns it on with only the small location model loaded (about 70 MB on x86).
+
+**Report back:** `free -m` before and after, `systemctl status shoebill`, the shoebill line of `ps -o rss,cmd -C shoebill`, and whether the UI works on the phone that will actually be used (Safari, if so).
+
+**Undo:** `sudo systemctl disable --now shoebill`. Remove `/usr/local/bin/shoebill`, `/etc/shoebill` and `/var/lib/shoebill` to erase it completely.
+
+### Working on the frontend
+
+The UI is plain Svelte 5 in `web/src`: `App.svelte` (shell, tabs, toast, leave dialog), `views/Today.svelte`, `Detail.svelte`, `Live.svelte`, `Settings.svelte`, `Activity.svelte`, and `lib/` (`api.js`, `spectro.js` for both spectrograms, `Icon.svelte`). Styles are in `app.css` and each component.
+
+```sh
+cd web && npm ci
+SHOEBILL=http://shoebill.local:8090 npm run dev    # hot reload, API calls go to the Pi
+```
+
+or with no Pi at all, `dev/demo.sh web /path/to/snapshot` and `SHOEBILL=http://127.0.0.1:8090 npm run dev`. To ship a UI change: `make pi`, copy the binary, `sudo systemctl restart shoebill`.
+
+## 6. Stage 2: shoebill takes over capture and scoring (done 2026-12-17)
+
+Do this when someone can watch it for an hour.
+
+**Before.** Note `free -m`, and from the old UI or the log, how long an analysis takes.
+
+**Measure first, then choose `worker.xnnpack`** (needs 0.1.1 or later, and stage 1 done):
+
+```sh
+sudo ./measure-worker.sh
+```
+
+It stops `birdnet_analysis` for a minute or two so two copies of the model are never loaded at once, scores BirdNET-Pi's reference recording with XNNPACK on and then off, and starts the analysis again if it was running. For each run it prints the scores and whether they match (`parity: PASS`), `XNNPACK: on|off`, `peak memory: N MB` and `time per 15 s of audio`. Pick the setting whose peak memory leaves room on the device and whose time stays well under the chunk length:
+
+```sh
+sudo -u birdnet shoebill set worker.xnnpack=false     # only if the numbers say so
+```
+
+Scores are compared to within 0.002, since a different CPU may move the last digit; on x86 they matched to four places either way. `shoebill selftest WAV [--expect NAME:P1,P2,…]` runs the same test by hand with the configured Python, model and XNNPACK setting.
+
+**Run.**
+
+```sh
+sudo ./stage2-takeover.sh
+```
+
+It records which old services were running and enabled, stops and disables `birdnet_recording`, `birdnet_analysis`, `livestream` and `icecast2`, and sets `capture.enabled` and `worker.enabled`. Before starting shoebill it runs two gates: `shoebill check` (starts the worker, builds the location list, scores three seconds of silence, reports the worker's peak memory, confirms the XNNPACK setting took effect, and reads the microphone for two seconds), then the parity self-test on BirdNET-Pi's reference recording. If either fails it runs `rollback.sh` by itself.
+
+**Check.**
+
+- `journalctl -u shoebill -f` shows `worker ready (tflite_runtime …)` and `local bird list: 246 species` (the number depends on the week).
+- The header says **Listening**. Activity → Device details shows a microphone level that moves with sound, the model runtime, "Bird model memory, peak" and "Last check took".
+- Live shows a moving spectrogram and, after the first chunk, "What it's hearing".
+- Play a bird recording near it. A bird expected in Santa Monica is saved and appears under Today without a reload. One that is not expected appears under Ignored with the reason; Unignore, play it again, and it is saved.
+- The clip plays and its spectrogram draws.
+- `dropped_chunks` in `/api/status` stays 0.
+
+**Measure and report back.**
+
+| What | How |
+|---|---|
+| Worker memory | "Bird model memory, peak" in Device details (`worker.peak_mb` in `/api/status`), and `ps -o rss,cmd -C python3` |
+| shoebill memory | `ps -o rss,cmd -C shoebill` |
+| System | `free -m`, and `dmesg | grep -i -E "oom|killed"` after an hour |
+| Time per chunk | "Last check took" in Device details, or `last_score_ms` in `/api/status` |
+| CPU | `top` for a minute: shoebill, python3, arecord |
+| Stability | `systemctl status shoebill` after an hour: no restarts; `dropped_chunks` still 0 |
+
+**If memory is tight.** `shoebill set worker.xnnpack=false` and restart: roughly half the worker memory on x86, slower scoring (`measure-worker.sh` gives the Pi's own numbers). If scoring then takes longer than the chunk, `dropped_chunks` will rise; raise `detection.chunk_seconds` no further than 30, or turn XNNPACK back on. `worker.threads` (1 to 4) is the other lever.
+
+**Known side effect.** `birds.db` switches to write-ahead journaling. PHP runs as the `caddy` user; if it cannot create files next to the database, the old UI will fail to read it. If the old UI must keep working during this stage: `shoebill set storage.wal=false`, stop shoebill, `shoebill journal-mode delete`, start shoebill.
+
+**Undo:** `sudo ./rollback.sh`.
+
+## 7. Stage 3: retire the old web server (done 2026-12-17; superseded by Caddy, see the live section)
+
+```sh
+sudo ./stage3-port80.sh
+```
+
+Stops and disables Caddy and PHP-FPM and moves shoebill to port 80. Check `http://shoebill.local/`. Undo with `rollback.sh`.
+
+After that, at leisure: enable-at-boot is already set for shoebill by stage 1; reboot once and confirm it comes back listening (BirdNET-Pi's recording and analysis were never enabled at boot on this device, so this is the first time listening survives a reboot). Uninstalling Caddy, PHP, Icecast and the BirdNET-Pi services is optional and not scripted. **Do not delete `~/BirdNET-Pi/birdnet` or `~/BirdNET-Pi/model`**: the worker runs from them.
+
+## 8. HTTPS on `birds.shoes` (done 2026-12-24; superseded by Caddy, see the live section)
+
+**Why.** Browsers only offer "Use current location" to HTTPS pages, and HTTPS keeps the login off the network in clear text. The domain `birds.shoes` is dedicated to this device and is used bare, with no prefix.
+
+**Shape.** The public DNS name points at the Pi's private address. Nothing is exposed to the internet and no port is forwarded: the name only resolves to something reachable from inside the LAN. The certificate is a normal Let's Encrypt one, proven through a DNS record (DNS-01), so the Pi never has to be reachable from outside. shoebill serves HTTPS itself on port 443 and turns its plain-HTTP port into a redirect.
+
+**Steps.**
+
+1. **Pin the address.** Reserve `192.168.254.136` for the Pi in the router's DHCP settings.
+2. **DNS.** Replace the apex `A` record of `birds.shoes` (currently GoDaddy's "Parked") with `192.168.254.136`. The existing `www` CNAME to `@` can stay.
+3. **Certificate.** On `crtr`, where the GoDaddy token already lives, obtain a certificate for `birds.shoes` (and `www.birds.shoes` if wanted) with an ACME client using the DNS-01 challenge. **Do not copy the token to the Pi**; it has account-wide DNS scope. The token expires 2026-12-21: the first certificate is good for 90 days regardless, but automatic renewal needs the rotated token, so rotate before relying on it.
+4. **Install on the Pi.** Copy the full chain and the private key to `/etc/shoebill/tls/fullchain.pem` and `/etc/shoebill/tls/privkey.pem`, owned by `birdnet`, key mode 0600. Make the renewal on `crtr` repeat this copy. shoebill notices changed files within about a minute and reloads them; no restart.
+5. **Turn it on.**
+
+   ```sh
+   sudo -u birdnet shoebill set server.https_listen=0.0.0.0:443 \
+     server.tls_cert=/etc/shoebill/tls/fullchain.pem server.tls_key=/etc/shoebill/tls/privkey.pem \
+     server.public_url=https://birds.shoes
+   sudo -u birdnet shoebill check        # https lines: certificate loads, expiry, covers birds.shoes, port free
+   sudo systemctl restart shoebill
+   ```
+
+**Check.**
+
+- `journalctl -u shoebill` shows `HTTPS on 0.0.0.0:443 (https://birds.shoes)` and `plain HTTP on … now redirects to HTTPS`.
+- From a machine on the LAN: `curl -sI https://birds.shoes/` answers `401` with no certificate complaint; `curl -sI http://192.168.254.136:8090/` answers `307` with `location: https://birds.shoes/`.
+- In a browser at `https://birds.shoes`: no warning; Settings shows **Use current location** and it fills in the coordinates; the Live tab still connects (in web-only mode it says it is unavailable, as before).
+
+**Things that can go wrong.**
+
+- **The name does not resolve on the LAN.** Some routers and DNS filters drop public names that point at private addresses ("DNS rebinding protection"). Allow `birds.shoes` in that setting, or add a local DNS entry.
+- **Port 443 is taken.** BirdNET-Pi's Caddyfile only declares `http://`, so 443 should be free; `shoebill check` and `ss -ltn` say for sure.
+- **HTTPS fails to start** (bad files, port taken): shoebill logs `HTTPS is off: …`, adds a line to Activity, and keeps serving plain HTTP without redirecting. It never refuses to start over this.
+- **Visiting by IP address** now lands on `https://birds.shoes`. To keep plain HTTP serving the UI as well, `shoebill set server.redirect_http=false`.
+
+**What is public.** The DNS record (a private address, useless from outside) and, through certificate transparency logs, the fact that a certificate for `birds.shoes` exists.
+
+**Verified here:** with a self-signed certificate for `birds.shoes` on x86: login, the `Secure` session cookie, the API, the UI, live audio over `wss`, the redirect, reload after replacing the files, and in headless Chrome the location button filling in coordinates (certificate errors ignored, location mocked). **Not verified:** a real Let's Encrypt certificate, Safari, and anything on the Pi.
+
+**Undo:** `sudo -u birdnet shoebill set server.https_listen=` and restart; put the DNS record back if wanted.
+
+## 9. Behaviour that differs from BirdNET-Pi
+
+- **The include list is gone.** "Only these birds" has no equivalent; imported include entries become favorites. Exclude → ignored, whitelist → added, with the same precedence (ignored wins).
+- **Nothing is scored until the location list has loaded.** BirdNET-Pi treats an empty list as "keep everything".
+- **Clips** are mono, and are cut from memory around the detection, so they can reach past a 15 s boundary. Default length 6 s as before.
+- **No recordings are written to the SD card** on their way to the model.
+- **Not written any more:** `BirdDB.txt`, the per-recording `.json` files in `StreamData`, `IdentifiedSoFar.txt`, PNG spectrograms.
+- **Rejected hits are stored** (30 days) with the reason.
+- **Settings apply without restarts**, including chunk length.
+- **Week number:** unchanged by default. See "Week numbers" in ARCHITECTURE.md for the `birdnet48` option and why it exists.
+
+## 10. Decisions waiting for the owner
+
+1. Whether favorites should be the only notification trigger (it is the default: notifications off, "only for my favorites" on).
+2. `location.week_scale`: stay with BirdNET-Pi's behaviour, or switch to the 48-week mapping (fewer birds expected in December: roughly 150 instead of 246 at this location).
+3. Whether to keep mp3 clips (needs ffmpeg per detection) or move to wav (larger, written directly).
+4. What to build next from the "not built" list. The map picker, disk purge and the LCD are the ones the earlier design discussion touched.
+
+## 11. Layout of this repository
+
+```
+src/            the server: main (CLI), config, app (shared state, ring buffer), capture, worker (link),
+                pipeline, rules, db, clips, notify, import, check, tls (HTTPS), web (API + UI serving)
+worker/         shoebill_worker.py, the Python scoring worker (embedded into the binary at build)
+web/            the Svelte UI; `npm run build` writes web/dist, which the binary embeds
+deploy/         shoebill.service, stage1/2/3 scripts, measure-worker.sh, rollback.sh, common.sh
+dev/demo.sh     run on a desktop from the snapshot
+docs/           this file and ARCHITECTURE.md
+```
