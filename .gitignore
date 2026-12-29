@@ -14,3 +14,15 @@ __pycache__/
 
 # Private design mockups; never committed.
 /shoebill-mockup-source*/
+
+# Birdcall ESP32-C5 firmware build artifacts (never commit build outputs or keys)
+birdcall/build/
+birdcall/.host-build/
+birdcall/sdkconfig
+birdcall/sdkconfig.old
+birdcall/sdkconfig.key
+birdcall/dependencies.lock
+birdcall/managed_components/
+birdcall/dist/
+*.pem
+

@@ -1,0 +1,38 @@
+# Birdcall defaults — Seeed XIAO ESP32-C5 + Infineon IM73D122 (PDM raw -> software 48 kHz PCM).
+# Pinned ESP-IDF: v6.1 at commit fff9895c (see birdcall/README.md).
+CONFIG_IDF_TARGET="esp32c5"
+
+# FW-13: 160 MHz while capturing software PDM. IDF v6.1 defaults C5 to 240 MHz; override explicitly.
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_160=y
+
+# 8 MiB flash + frozen custom two-slot OTA table (FW-40).
+CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+CONFIG_PARTITION_TABLE_FILENAME="partitions.csv"
+
+# PSRAM enabled (quad SPI, 80 MHz); PCM ring goes in PSRAM, DMA/filter buffers internal.
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_QUAD=y
+CONFIG_SPIRAM_SPEED_80M=y
+
+# Automatic software rollback until new firmware links and streams 10 s (FW-43).
+# Anti-rollback is an eFuse secure-version feature and stays OFF (FW-5).
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+CONFIG_BOOTLOADER_APP_ANTI_ROLLBACK=n
+
+# Signed app images verified at OTA update time against the running signed app's public-key digest
+# (esp_secure_boot_verify path inside esp_ota_end). Hardware Secure Boot stays OFF -> no eFuses.
+# Every image flashed to device, including the first USB image, MUST be signed.
+CONFIG_SECURE_SIGNED_APPS_NO_SECURE_BOOT=y
+CONFIG_SECURE_SIGNED_APPS_RSA_SCHEME=y
+CONFIG_SECURE_SIGNED_ON_UPDATE_NO_SECURE_BOOT=y
+
+# Explicitly pin every eFuse-burning switch OFF (FW-5).
+CONFIG_SECURE_BOOT=n
+CONFIG_SECURE_FLASH_ENC_ENABLED=n
+CONFIG_SECURE_DISABLE_ROM_DL_MODE=n
+CONFIG_SECURE_ENABLE_SECURE_ROM_DL_MODE=n
+
+# -Os per PdmFilter fixed-point design.
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y
