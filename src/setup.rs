@@ -64,6 +64,16 @@ struct Session {
     joining: bool,
     /// Why the last join attempt failed, when the hotspot is back up.
     error: Option<String>,
+    /// When the person chose a network on the device before starting the
+    /// hotspot, the portal is locked to it: the phone only enters that
+    /// network's password and the server refuses any other SSID.
+    target: Option<Target>,
+}
+
+#[derive(Clone)]
+struct Target {
+    ssid: String,
+    protected: bool,
 }
 
 struct End {
@@ -85,6 +95,7 @@ impl Setup {
                 "active": true,
                 "code": s.code,
                 "phase": if s.joining { "joining" } else { "hotspot" },
+                "target_ssid": s.target.as_ref().map(|t| t.ssid.as_str()),
             }),
             None => json!({ "active": false, "code": Value::Null }),
         }
@@ -124,11 +135,14 @@ fn peer_of(parts: &axum::http::request::Parts) -> Option<SocketAddr> {
     parts.extensions.get::<axum::extract::ConnectInfo<SocketAddr>>().map(|c| c.0)
 }
 
-pub async fn start_api(State(app): State<std::sync::Arc<App>>, parts: axum::http::request::Parts, headers: axum::http::HeaderMap) -> Response {
+pub async fn start_api(State(app): State<std::sync::Arc<App>>, parts: axum::http::request::Parts, headers: axum::http::HeaderMap, body: axum::body::Bytes) -> Response {
     if !owner_or_device(&app, &headers, peer_of(&parts)) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    match start(app).await {
+    let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let target_ssid = v.get("ssid").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let target_protected = v.get("protected").and_then(Value::as_bool).unwrap_or(true);
+    match start_target(app, target_ssid.map(|ssid| Target { ssid, protected: target_protected })).await {
         Ok(code) => Json(json!({ "ok": true, "code": code })).into_response(),
         Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
     }
@@ -196,15 +210,32 @@ fn new_code() -> String {
 /// Bring the hotspot up and start the portal. Returns once the radio is the
 /// hotspot and the page is listening. Calling it again while it runs returns
 /// the current code.
-pub async fn start(app: std::sync::Arc<App>) -> Result<String, String> {
+async fn start_target(app: std::sync::Arc<App>, target: Option<Target>) -> Result<String, String> {
     if let Some(s) = app.setup.inner.lock().unwrap().session.as_ref() {
         if !s.joining {
-            return Ok(s.code.clone());
+            let code = s.code.clone();
+            if target.is_some() {
+                let mut inner = app.setup.inner.lock().unwrap();
+                if let Some(s) = inner.session.as_mut() {
+                    if !s.joining {
+                        s.target = target;
+                    }
+                }
+            }
+            return Ok(code);
         }
     }
     let _guard = app.setup.radio.lock().await;
     // Someone else may have started while we waited for the radio.
     if let Some(s) = app.setup.inner.lock().unwrap().session.as_ref() {
+        if !s.joining && target.is_some() {
+            let mut inner = app.setup.inner.lock().unwrap();
+            if let Some(s) = inner.session.as_mut() {
+                if !s.joining {
+                    s.target = target;
+                }
+            }
+        }
         return Ok(s.code.clone());
     }
 
@@ -224,7 +255,7 @@ pub async fn start(app: std::sync::Arc<App>) -> Result<String, String> {
 
     {
         let mut inner = app.setup.inner.lock().unwrap();
-        inner.session = Some(Session { code: code.clone(), joining: false, error: None });
+        inner.session = Some(Session { code: code.clone(), joining: false, error: None, target });
         inner.last_end = None;
     }
     let (tx, rx) = oneshot::channel::<()>();
@@ -287,6 +318,7 @@ fn portal(app: std::sync::Arc<App>) -> Router {
         .route("/api/setup/scan", get(scan))
         .route("/api/setup/join", post(join))
         .route("/api/setup/done", get(done_api))
+        .route("/api/setup/target", get(target_api))
         .route("/{*rest}", get(probe))
         .with_state(app)
 }
@@ -336,6 +368,14 @@ struct JoinBody {
 /// Try the network. The helper leaves the hotspot, tries to join, and brings
 /// the hotspot back (with the same code) if it cannot. Answer the phone right
 /// away: the radio leaves the hotspot next.
+async fn target_api(State(app): State<std::sync::Arc<App>>) -> Response {
+    let inner = app.setup.inner.lock().unwrap();
+    match inner.session.as_ref().and_then(|s| s.target.as_ref()) {
+        Some(t) => Json(json!({"ssid": t.ssid, "protected": t.protected})).into_response(),
+        None => Json(json!({"ssid": Value::Null})).into_response(),
+    }
+}
+
 async fn join(State(app): State<std::sync::Arc<App>>, Json(b): Json<JoinBody>) -> Response {
     let ssid = b.ssid.trim().to_string();
     if ssid.is_empty() {
@@ -347,6 +387,13 @@ async fn join(State(app): State<std::sync::Arc<App>>, Json(b): Json<JoinBody>) -
             None => return (StatusCode::GONE, Json(json!({"error": "Wi-Fi setup is not running on the device"}))).into_response(),
             Some(s) if s.joining => return (StatusCode::CONFLICT, Json(json!({"error": "Already trying a network"}))).into_response(),
             Some(s) => {
+                // A target chosen on the device cannot be changed from the phone:
+                // no accidental joins of a neighbouring network from the popup.
+                if let Some(t) = s.target.as_ref() {
+                    if t.ssid != ssid {
+                        return (StatusCode::FORBIDDEN, Json(json!({"error": format!("This setup is only for {}", t.ssid)}))).into_response();
+                    }
+                }
                 s.joining = true;
                 s.error = None;
             }
@@ -443,7 +490,7 @@ mod tests {
         let s = &w.app.setup;
         {
             let mut inner = s.inner.lock().unwrap();
-            inner.session = Some(Session { code: "12345678".into(), joining: false, error: None });
+            inner.session = Some(Session { code: "12345678".into(), joining: false, error: None, target: None });
         }
         assert_eq!(s.status_value()["phase"], "hotspot");
         assert_eq!(s.done_value()["state"], "hotspot");
@@ -473,6 +520,36 @@ mod tests {
         assert_eq!(s.done_value()["joined"], true);
         assert_eq!(s.done_value()["state"], "joined");
         assert_eq!(s.active(), false);
+    }
+
+    #[tokio::test]
+    async fn a_locked_target_refuses_any_other_ssid_from_the_phone() {
+        use axum::routing::post;
+        let w = crate::testkit::empty("target-lock");
+        {
+            let mut inner = w.app.setup.inner.lock().unwrap();
+            inner.session = Some(Session {
+                code: "12345678".into(),
+                joining: false,
+                error: None,
+                target: Some(Target { ssid: "Internet Tube".into(), protected: true }),
+            });
+        }
+        let router = Router::new().route("/api/setup/join", post(join)).with_state(w.app.clone());
+
+        // Another SSID (e.g. a neighbour's open network) is refused before any radio work.
+        let req = Request::builder()
+            .method("POST").uri("/api/setup/join").header("content-type", "application/json")
+            .body(Body::from(json!({"ssid": "NeighborOpen", "password": ""}).to_string())).unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(!w.app.setup.done_value()["joining"].as_bool().unwrap());
+
+        // Target info is exposed to the page so it only asks for that password.
+        let (_, _, body) = get_portal(w.app.clone(), "/api/setup/target").await;
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["ssid"], "Internet Tube");
+        assert_eq!(v["protected"], true);
     }
 
     #[tokio::test]

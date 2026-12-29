@@ -41,7 +41,32 @@ async function readOutcome(url, ms) {
 
 // ---- pick the network ------------------------------------------------
 
+let lockedTarget = null;
+
+async function init() {
+  const t = await readJson('/api/setup/target', 3500);
+  if (t && typeof t.ssid === 'string' && t.ssid) {
+    lockedTarget = { ssid: t.ssid, protected: t.protected !== false };
+    $('back').style.display = 'none';
+    $('b-retry').textContent = 'Enter password again';
+    pick(lockedTarget);
+    return;
+  }
+  loadNetworks();
+}
+
+async function readJson(url, ms) {
+  try {
+    const r = await fetchTimeout(url, {}, ms);
+    if (!r.ok) return null;
+    return await r.json();
+  } catch {
+    return null;
+  }
+}
+
 async function loadNetworks() {
+  if (lockedTarget) { pick(lockedTarget); return; }
   const ul = $('nets');
   ul.innerHTML = '<li><button disabled style="color:var(--muted)">Looking for networks…</button></li>';
   try {
@@ -123,7 +148,10 @@ async function awaitOutcome() {
   $('why').textContent = 'Could not confirm from this page. Check the device: if its screen says Connected, it is on your Wi-Fi and this page can be closed.';
   show('s-retry');
 }
-$('b-retry').onclick = () => { show('s-net'); loadNetworks(); };
+$('b-retry').onclick = () => {
+  if (lockedTarget) { pick(lockedTarget); return; }
+  show('s-net'); loadNetworks();
+};
 
 // ---- helpers -----------------------------------------------------------------
 
@@ -131,4 +159,4 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 function bars(sig) { const n = sig >= 70 ? 4 : sig >= 50 ? 3 : sig >= 30 ? 2 : 1; return '▁▃▅▇'.slice(0, n) + '<span style="opacity:.3">' + '▁▃▅▇'.slice(n) + '</span>'; }
 
-loadNetworks();
+init();

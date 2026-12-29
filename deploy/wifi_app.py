@@ -1,31 +1,26 @@
 """Shoebill Wi-Fi app for the Whisplay built-in 'WiFi' slot (one-button hardware).
 
-Replaces the vendor keyboard-based internal app in place at
-`~/Whisplay/daemon/internal_apps/wifi_app.py`. Same class name, constructor and
-manager hooks, so `manager.py` and `whisplay_daemon.py` are untouched.
+Installed over `~/Whisplay/daemon/internal_apps/wifi_app.py`. Same class name,
+constructor and manager hooks, so `manager.py` and `whisplay_daemon.py` are
+untouched. Only renders `kind: "list"` views; never opens a password keyboard.
 
-One-button rules (drawn by the daemon's native list renderer):
-- Short click: move to the next row ("next").
-- Long press: choose the highlighted row ("select").
-
-What it does:
-- Always lists nearby Wi-Fi networks. It never opens a password keyboard.
-- Saved network: Join (uses its stored password, never asks again) or Forget.
-- Open network: Join directly, no password needed.
-- Brand-new protected network: 'Join with phone' starts the `shoebill` hotspot
-  and shows the 8-digit code right here; the phone's portal page takes the
-  network password. 'Hotspot setup' on the main list does the same without
-  pre-choosing a network.
-- Long-pressing while the hotspot code is on screen stops the hotspot.
+Mental model (three clear lists, never mixed):
+- Main WiFi list = your registered (saved) networks. Forget removes the SSID
+  from this list immediately and for good. Join on a saved network uses its
+  stored password, with no prompts.
+- Hotspot setup = nearby available networks (fresh scan on entry). Picking one
+  starts the `shoebill` hotspot locked to that network; the screen shows the
+  8-digit hotspot code and the phone asks only for that network's password
+  (never a scan list of other networks, and the server refuses other SSIDs).
+  `Not listed` is the escape hatch for hidden networks, letting the phone pick.
+- Long-pressing while the hotspot code is shown stops the hotspot.
 
 All radio changes go through `/usr/local/lib/shoebill-wifi.py` (root helper,
-sudo-allow-listed for `birdnet`, flock-serialized, refuses AP/wired profiles).
-Starting/stopping the setup hotspot goes through Shoebill on loopback, the
-same endpoints the screen app and portal use.
+sudo-allow-listed, flock-serialized, refuses AP/wired profiles). Hotspot
+start/stop goes through Shoebill on loopback.
 """
 
 import json
-import re
 import subprocess
 import threading
 import time
@@ -49,17 +44,20 @@ class WifiNetwork:
     ipv4: str = ""
     saved_uuid: str = ""
     protected: bool = True
+    in_range: bool = True
 
 
 @dataclass
 class WifiViewState:
-    networks: list = field(default_factory=list)
+    networks: list = field(default_factory=list)  # saved networks on main list
+    available: list = field(default_factory=list)  # scan results on Hotspot setup list
     selected_index: int = 0
     busy: bool = False
     status: str = "Loading..."
     last_refresh_at: float = 0.0
-    screen: str = "list"  # "list" | "actions" | "hotspot"
-    target_ssid: str = ""
+    screen: str = "list"  # "list" | "actions" | "avail" | "hotspot"
+    target_ssid: str = ""  # action-menu target, or locked hotspot target SSID
+    target_protected: bool = True
     hotspot_code: str = ""
     hotspot_phase: str = "hotspot"
 
@@ -92,7 +90,7 @@ class WifiInternalApp:
         self._request_exit = request_exit
         self.state = WifiViewState()
 
-    # ---- helpers ------------------------------------------------------------
+    # ---- plumbing ----------------------------------------------------------
 
     def builtin_app(self) -> AppRecord:
         return AppRecord(
@@ -134,26 +132,27 @@ class WifiInternalApp:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.loads(r.read() or b"{}")
 
-    def _bg(self, target):
-        threading.Thread(target=target, daemon=True).start()
+    def _bg(self, fn):
+        threading.Thread(target=fn, daemon=True).start()
 
-    # ---- manager hooks --------------------------------------------------------
+    # ---- manager hooks -------------------------------------------------------
 
     def activate(self):
-        with self._lock:
-            self.state.selected_index = 0
-        # If a setup hotspot is already running, show its code right away.
+        # Re-opening while a hotspot session is running shows its code at once.
         try:
             s = self._server("/api/setup", timeout=5)
         except Exception:
             s = {"active": False}
-        if s.get("active"):
-            with self._lock:
+        with self._lock:
+            self.state.selected_index = 0
+            if s.get("active"):
                 self.state.screen = "hotspot"
                 self.state.hotspot_code = s.get("code") or ""
                 self.state.hotspot_phase = s.get("phase") or "hotspot"
+                self.state.target_ssid = s.get("target_ssid") or ""
                 self.state.selected_index = 1
                 self.state.status = "Hotspot running"
+        if self.state.screen == "hotspot":
             self._mark_dirty()
             self._bg(self._watch_hotspot)
             return
@@ -177,56 +176,61 @@ class WifiInternalApp:
             if self.state.busy or self.state.screen == "hotspot":
                 return
             self.state.busy = True
-        self._bg(self._refresh)
+            screen = self.state.screen
+        self._bg(self._refresh_avail if screen == "avail" else self._refresh_saved)
 
-    # ---- rows (single source of truth for drawing and button actions) ---------
+    # ---- rows (one source of truth for render and actions) --------------------
 
-    def _target(self) -> WifiNetwork:
+    def _target_saved(self) -> WifiNetwork:
         for n in self.state.networks:
             if n.ssid == self.state.target_ssid:
                 return n
-        return WifiNetwork(ssid=self.state.target_ssid or "Wi-Fi")
+        return WifiNetwork(ssid=self.state.target_ssid or "Wi-Fi", saved_uuid="")
 
     def _rows(self):
         """List of (key, title, meta). Caller holds self._lock."""
-        rows = [("back", "Back", "Return to desktop")]
         if self.state.screen == "list":
-            rows.append(("hotspot", "Hotspot setup", "Add Wi-Fi with your phone"))
+            rows = [
+                ("back", "Back", "Return to desktop"),
+                ("hotspot", "Hotspot setup", "Join a network with phone"),
+            ]
             for n in self.state.networks:
                 if n.active:
                     meta = "Connected" + (f" · {n.ipv4}" if n.ipv4 else "")
-                elif n.saved_uuid:
-                    meta = f"Saved · signal {n.signal}%"
-                elif not n.protected:
-                    meta = f"Open · signal {n.signal}%"
+                elif not n.in_range:
+                    meta = "Saved · not in range"
                 else:
-                    meta = f"Signal {n.signal}% · locked"
-                rows.append(("net", n.ssid or "<Hidden>", meta[:32]))
+                    meta = f"Saved · signal {n.signal}%"
+                rows.append(("net", n.ssid, meta[:32]))
             return rows
 
         if self.state.screen == "actions":
-            rows = [("back", "Back", "Back to network list")]
-            n = self._target()
-            if n.active:
-                if n.saved_uuid:
-                    rows.append(("forget", "Forget", "Forget saved password"))
-            elif n.saved_uuid:
+            n = self._target_saved()
+            rows = [("back", "Back", "Back to saved networks")]
+            if not n.active:
                 rows.append(("connect_saved", "Join", "Use saved password"))
-                rows.append(("forget", "Forget", "Forget saved password"))
-            elif not n.protected:
-                rows.append(("join_open", "Join", "Open network, no password"))
-            else:
-                rows.append(("phone_join", "Join with phone", "Show hotspot code"))
+            if n.saved_uuid:
+                rows.append(("forget", "Forget", "Remove from list"))
+            return rows
+
+        if self.state.screen == "avail":
+            rows = [
+                ("back", "Back", "Back to saved networks"),
+                ("pick_on_phone", "Not listed?", "Choose network on phone"),
+            ]
+            for n in self.state.available:
+                meta = f"Open · {n.signal}%" if not n.protected else f"Signal {n.signal}%"
+                rows.append(("pick_avail", n.ssid, meta))
             return rows
 
         # hotspot screen
         code = self.state.hotspot_code or "........"
         return [
-            ("noop", f"Code: {code}", "Network: shoebill"),
-            ("stop_hotspot", "Stop hotspot", "Turn off and go back"),
+            ("noop", f"Code: {code}", "Hotspot password"),
+            ("stop_hotspot", "Stop hotspot", "Cancel and turn off"),
         ]
 
-    # ---- button and keyboard input ---------------------------------------------
+    # ---- input ---------------------------------------------------------------
 
     def handle_button(self, is_long_press: bool):
         with self._lock:
@@ -236,134 +240,143 @@ class WifiInternalApp:
                 self.state.selected_index = (self.state.selected_index + 1) % max(len(rows), 1)
                 self._mark_dirty()
                 return
-            key = rows[self.state.selected_index][0]
             idx = self.state.selected_index
+            key = rows[idx][0]
             busy = self.state.busy
             screen = self.state.screen
-            target = self._target() if screen == "actions" else None
-            if screen == "list" and idx >= 2 and key == "net":
+
+            if screen == "list" and key == "net":
                 net = self.state.networks[idx - 2]
                 self.state.target_ssid = net.ssid
                 self.state.screen = "actions"
-                # Pre-select 'Join' (never 'Forget') when joining is offered.
+                # Join pre-selected when offered; otherwise Back, never Forget.
                 self.state.selected_index = 0 if net.active else 1
                 self._mark_dirty()
                 return
+            if screen == "list" and key == "hotspot" and not busy:
+                self.state.screen = "avail"
+                self.state.available = []
+                self.state.selected_index = 0
+                self.state.busy = True
+                self.state.status = "Scanning nearby..."
+                self._mark_dirty()
+                self._bg(self._load_available)
+                return
 
-        if key == "noop":
+        if key == "noop" or busy:
             return
         if key == "back":
             with self._lock:
                 if self.state.screen == "actions":
-                    back_to = self._index_of_ssid(self.state.target_ssid)
+                    back_to = self._index_of_saved(self.state.target_ssid)
                     self.state.screen = "list"
                     self.state.selected_index = back_to
                     self._mark_dirty()
                     return
+                if self.state.screen == "avail":
+                    self.state.screen = "list"
+                    self.state.selected_index = 1  # stay on Hotspot setup
+                    self._mark_dirty()
+                    return
             self._request_exit()
             return
-        if busy:
-            return
 
-        if key == "hotspot":
+        if key == "pick_avail":
+            n = self.state.available[idx - 2]
             self._set_busy("Starting hotspot...")
-            self._bg(lambda: self._start_hotspot(""))
-        elif key == "phone_join":
+            self._bg(lambda: self._start_hotspot(n.ssid, n.protected))
+        elif key == "pick_on_phone":
             self._set_busy("Starting hotspot...")
-            self._bg(lambda: self._start_hotspot(target.ssid))
+            self._bg(lambda: self._start_hotspot("", True))
         elif key == "stop_hotspot":
             self._set_busy("Turning hotspot off...")
             self._bg(self._stop_hotspot)
-        elif key == "connect_saved":
-            self._set_busy(f"Joining {target.ssid[:14]}...")
-            self._bg(lambda: self._connect_saved(target))
-        elif key == "join_open":
-            self._set_busy(f"Joining {target.ssid[:14]}...")
-            self._bg(lambda: self._join_open(target))
-        elif key == "forget":
-            self._set_busy(f"Forgetting {target.ssid[:14]}...")
-            self._bg(lambda: self._forget(target))
+        elif key in ("connect_saved", "forget"):
+            with self._lock:
+                n = self._target_saved()
+            if key == "connect_saved":
+                self._set_busy(f"Joining {n.ssid[:14]}...")
+                self._bg(lambda: self._connect_saved(n))
+            else:
+                # Remove from the list immediately so Forget visibly takes effect.
+                with self._lock:
+                    self.state.networks = [x for x in self.state.networks if x.ssid != n.ssid]
+                    self.state.screen = "list"
+                    self.state.selected_index = self._index_of_saved(n.ssid)
+                self._mark_dirty()
+                self._set_busy(f"Forgetting {n.ssid[:14]}...")
+                self._bg(lambda: self._forget(n))
 
     def handle_keyboard_action(self, action):
-        # Optional external keyboard convenience only; never enters input mode.
         if action == "up":
             with self._lock:
                 rows = self._rows()
                 self.state.selected_index = (self.state.selected_index - 1) % max(len(rows), 1)
             self._mark_dirty()
-        elif action in ("down",):
+        elif action == "down":
             self.handle_button(False)
         elif action == "submit":
             self.handle_button(True)
         elif action == "cancel":
-            if self.state.screen != "list":
+            if self.state.screen in ("actions", "avail"):
                 self.handle_button(True)
             else:
                 self._request_exit()
 
-    # ---- view model for the native renderer --------------------------------------
+    # ---- rendering -------------------------------------------------------------
 
     def view_model(self) -> dict:
         with self._lock:
             rows = self._rows()
             self.state.selected_index = min(self.state.selected_index, max(len(rows) - 1, 0))
             items = [{"title": t[:22], "meta": m[:34]} for _, t, m in rows]
-
-            if self.state.screen == "hotspot":
-                if self.state.hotspot_phase == "joining":
-                    d0, d1 = "Joining your Wi-Fi...", "Please wait a moment"
-                else:
-                    d0, d1 = "Join 'shoebill' on phone", "Page opens by itself"
-                return {
-                    "kind": "list",
-                    "title": "Wi-Fi setup",
-                    "subtitle": "SSID: shoebill",
-                    "items": items,
-                    "selected_index": self.state.selected_index,
-                    "status": self.state.status,
-                    "busy": self.state.busy,
-                    "detail_lines": [d0, d1],
-                }
-
-            if self.state.screen == "actions":
-                n = self._target()
-                sec = n.security or ("Open" if not n.protected else "Wi-Fi")
-                subtitle = f"{sec} · {n.signal}%"[:28]
-                hints = {
-                    "connect_saved": ["Uses saved password", "Hold select to join"],
-                    "forget": ["Erases saved password", "Re-add later via hotspot"],
-                    "join_open": ["Open network (no key)", "Hold select to join"],
-                    "phone_join": ["Password via your phone", "Hold to show code"],
-                }.get(rows[self.state.selected_index][0], ["Click next · hold select", ""])
-                return {
-                    "kind": "list",
-                    "title": (n.ssid or "Wi-Fi")[:22],
-                    "subtitle": subtitle,
-                    "items": items,
-                    "selected_index": self.state.selected_index,
-                    "status": self.state.status,
-                    "busy": self.state.busy,
-                    "detail_lines": hints,
-                }
-
-            # main list
-            active = next((n for n in self.state.networks if n.active), None)
-            subtitle = (f"On: {active.ssid}" if active else "Wi-Fi not connected")[:30]
-            d1 = "Hold select on a row"
-            if rows[self.state.selected_index][0] == "hotspot":
-                d1 = "Code appears here" if not self.state.networks else "For adding new Wi-Fi"
-            return {
+            base = {
                 "kind": "list",
-                "title": "WiFi",
-                "subtitle": subtitle,
                 "items": items,
                 "selected_index": self.state.selected_index,
                 "status": self.state.status,
                 "busy": self.state.busy,
-                "detail_lines": [self.state.status[:28], d1[:28]],
             }
 
-    # ---- background work ---------------------------------------------------------
+            if self.state.screen == "hotspot":
+                if self.state.hotspot_phase == "joining":
+                    d0, d1 = "Joining your Wi-Fi...", "Please wait a moment"
+                elif self.state.target_ssid:
+                    d0 = f"Wi-Fi pw for: {self.state.target_ssid}"[:28]
+                    d1 = "Asked on phone now"
+                else:
+                    d0, d1 = "Pick network on phone", "Then enter its Wi-Fi pw"
+                base.update({"title": "Wi-Fi setup", "subtitle": "Hotspot: shoebill", "detail_lines": [d0, d1]})
+                return base
+
+            if self.state.screen == "avail":
+                base.update({
+                    "title": "Available Wi-Fi",
+                    "subtitle": "Pick the network to join",
+                    "detail_lines": ["Shows nearby Wi-Fi", "Phone types password" if self.state.selected_index >= 2 else "Hold select to start"],
+                })
+                return base
+
+            if self.state.screen == "actions":
+                n = self._target_saved()
+                hints = {
+                    "connect_saved": ["Uses saved password", "Hold select to join"],
+                    "forget": ["Removes SSID from list", "Re-add via Hotspot setup"],
+                }.get(rows[self.state.selected_index][0], ["Click next · hold select", ""])
+                base.update({"title": n.ssid[:22], "subtitle": "Saved network", "detail_lines": hints})
+                return base
+
+            active = next((n for n in self.state.networks if n.active), None)
+            subtitle = (f"On: {active.ssid}" if active else "No saved Wi-Fi joined")[:30]
+            d1 = "For a new network" if rows[self.state.selected_index][0] == "hotspot" else "Click next · hold select"
+            base.update({
+                "title": "WiFi",
+                "subtitle": subtitle,
+                "detail_lines": [self.state.status[:28], d1[:28]],
+            })
+            return base
+
+    # ---- work -------------------------------------------------------------------
 
     def _set_busy(self, status: str):
         with self._lock:
@@ -371,26 +384,26 @@ class WifiInternalApp:
             self.state.status = status
         self._mark_dirty()
 
-    def _finish(self, status: str, screen: str = None):
+    def _finish(self, status: str):
         with self._lock:
             self.state.busy = False
             self.state.status = status[:40]
-            if screen is not None:
-                self.state.screen = screen
-                self.state.selected_index = 0
         self._mark_dirty()
 
-    def _start_hotspot(self, target_ssid: str):
+    def _start_hotspot(self, ssid: str, protected: bool):
         try:
-            r = self._server("/api/setup/start", "POST", {}, timeout=45)
+            body = {"ssid": ssid, "protected": protected} if ssid else {}
+            r = self._server("/api/setup/start", "POST", body, timeout=45)
             code = r.get("code") or ""
             with self._lock:
                 self.state.screen = "hotspot"
                 self.state.hotspot_code = code
                 self.state.hotspot_phase = "hotspot"
+                self.state.target_ssid = ssid
+                self.state.target_protected = protected
                 self.state.selected_index = 1
                 self.state.busy = False
-                self.state.status = f"Pick {target_ssid[:12]}" if target_ssid else "Hotspot ready"
+                self.state.status = "Hotspot up"
             self._mark_dirty()
             self._watch_hotspot()
         except Exception as e:
@@ -410,13 +423,15 @@ class WifiInternalApp:
                 with self._lock:
                     code = s.get("code") or self.state.hotspot_code
                     ph = s.get("phase") or "hotspot"
-                    changed = code != self.state.hotspot_code or ph != self.state.hotspot_phase
+                    tssid = s.get("target_ssid") or self.state.target_ssid
+                    changed = code != self.state.hotspot_code or ph != self.state.hotspot_phase or tssid != self.state.target_ssid
                     self.state.hotspot_code = code
                     self.state.hotspot_phase = ph
+                    self.state.target_ssid = tssid
                 if changed:
                     self._mark_dirty()
                 continue
-            # Setup ended on its own (joined or timed out).
+            # Setup ended on its own.
             joined = False
             try:
                 d = self._server("/api/setup/done", timeout=5)
@@ -426,45 +441,57 @@ class WifiInternalApp:
             with self._lock:
                 if self.state.screen != "hotspot" or self.state.busy:
                     return
-            self._refresh_now(
-                status="Connected to Wi-Fi!" if joined else "Hotspot setup ended",
-                screen="list",
-            )
+            self._collect_and_set("Connected to Wi-Fi!" if joined else "Hotspot setup ended", "list")
             return
 
     def _stop_hotspot(self):
         try:
             self._server("/api/setup/stop", "POST", {}, timeout=75)
-            self._refresh_now(status="Hotspot off", screen="list")
+            self._collect_and_set("Hotspot off", "list")
         except Exception as e:
             self._finish(f"Stop failed: {str(e)[:18]}")
 
     def _connect_saved(self, n: WifiNetwork):
         try:
             self._helper("connect", n.saved_uuid, timeout=55)
-            self._refresh_now(status=f"Connected to {n.ssid}", screen="list", focus_ssid=n.ssid)
-        except Exception as e:
-            self._finish(f"Couldn't join {n.ssid[:12]}")
-
-    def _join_open(self, n: WifiNetwork):
-        try:
-            self._helper("join", n.ssid, timeout=55, input_text="\n")
-            self._refresh_now(status=f"Connected to {n.ssid}", screen="list", focus_ssid=n.ssid)
+            self._collect_and_set(f"Connected to {n.ssid}", "list")
         except Exception:
-            self._finish(f"Couldn't join {n.ssid[:12]}")
+            self._finish(f"Couldn't join {n.ssid[:14]}")
 
     def _forget(self, n: WifiNetwork):
+        # SSID is already off self.state.networks; confirm removal on device.
         try:
             self._helper("forget", n.saved_uuid, timeout=30)
-            self._refresh_now(status=f"Forgot {n.ssid}", screen="list")
+            self._collect_and_set(f"Forgot {n.ssid}", "list", keep_ssids={n.ssid})
         except Exception as e:
-            self._finish(f"Couldn't forget ({str(e)[:16]})")
+            self._finish(f"Couldn't forget: {str(e)[:16]}")
 
-    def _refresh_now(self, status: str, screen: str, focus_ssid: str = ""):
+    def _index_of_saved(self, ssid: str) -> int:
+        for i, n in enumerate(self.state.networks):
+            if n.ssid == ssid:
+                return i + 2
+        return 0
+
+    def _refresh_saved(self):
+        try:
+            self._collect_saved()
+        except Exception as e:
+            with self._lock:
+                self.state.status = (str(e) or "Read failed")[:40]
+        with self._lock:
+            self.state.busy = False
+            self.state.last_refresh_at = time.time()
+            rows = self._rows()
+            self.state.selected_index = min(self.state.selected_index, max(len(rows) - 1, 0))
+            if self.state.status in ("Loading...", "Scanning Wi-Fi..."):
+                self.state.status = "Saved networks only" if self.state.networks else "No saved Wi-Fi yet"
+        self._mark_dirty()
+
+    def _collect_and_set(self, status: str, screen: str, keep_ssids=frozenset()):
         with self._lock:
             self.state.busy = True
         try:
-            self._collect_networks()
+            self._collect_saved(skip_ssids=keep_ssids)
         except Exception:
             pass
         with self._lock:
@@ -472,74 +499,22 @@ class WifiInternalApp:
             self.state.status = status[:40]
             self.state.screen = screen
             self.state.last_refresh_at = time.time()
-            self.state.selected_index = self._index_of_ssid(focus_ssid) if focus_ssid else 0
+            self.state.selected_index = 0
         self._mark_dirty()
 
-    def _index_of_ssid(self, ssid: str) -> int:
-        for i, n in enumerate(self.state.networks):
-            if n.ssid == ssid:
-                return i + 2  # +2 for Back and Hotspot setup rows
-        return 0
-
-    def _refresh(self):
-        # refresh_async() already claimed busy=True; always release it here.
+    def _radio_status(self) -> dict:
         try:
-            self._collect_networks()
-        except Exception as e:
-            with self._lock:
-                self.state.status = (str(e) or "Scan failed")[:40]
-        with self._lock:
-            self.state.busy = False
-            self.state.last_refresh_at = time.time()
-            rows = self._rows()
-            self.state.selected_index = min(self.state.selected_index, max(len(rows) - 1, 0))
-            if self.state.status in ("Loading...", "Scanning Wi-Fi..."):
-                self.state.status = "Networks updated" if self.state.networks else "No Wi-Fi found yet"
-        self._mark_dirty()
-
-    def _collect_networks(self):
-        # 1. Radio status via helper (read-only).
-        try:
-            st = self._helper("status", timeout=15)
+            return self._helper("status", timeout=12)
         except Exception:
-            st = {"mode": "off"}
-        if st.get("mode") == "hotspot":
-            # Never run a client scan while radio is an AP (brcmfmac firmware stalls).
-            with self._lock:
-                self.state.networks = []
-                self.state.status = "Hotspot is running"
-                self.state.last_refresh_at = time.time()
-            return
+            return {"mode": "off"}
 
-        # 2. Saved client profiles: ssid -> profile UUID (one summary + per-profile read).
-        saved = {}
-        r = self._run(["/usr/bin/nmcli", "--terse", "--colors", "no", "-f", "NAME,UUID,TYPE", "connection", "show"], timeout=15)
-        uuids = []
-        for line in r.stdout.splitlines():
-            parts = _split_fields(line, 3)
-            if len(parts) == 3 and parts[2] == "802-11-wireless" and parts[0] != "shoebill-setup":
-                uuids.append(parts[1])
-        for u in uuids:
-            try:
-                pr = self._run(["/usr/bin/nmcli", "--terse", "--colors", "no", "connection", "show", "uuid", u], timeout=8)
-            except Exception:
-                continue
-            ssid = None
-            mode = "infrastructure"
-            for l in pr.stdout.splitlines():
-                if l.startswith("802-11-wireless.ssid:"):
-                    ssid = l.split(":", 1)[1].strip().replace("\\:", ":")
-                elif l.startswith("802-11-wireless.mode:"):
-                    mode = l.split(":", 1)[1].strip()
-            if ssid and mode != "ap" and ssid not in saved:
-                saved[ssid] = u
-
-        # 3. Nearby networks scan (radio is in client/off mode, safe to scan).
+    def _scan_nearby(self) -> dict:
+        """Nearby SSIDs by SSID name. Never called while radio is an AP."""
         nets = {}
         sr = self._run(
             ["/usr/bin/nmcli", "--terse", "--escape", "yes", "--colors", "no",
              "--fields", "SSID,SIGNAL,SECURITY", "device", "wifi", "list", "--rescan", "auto"],
-            timeout=20,
+            timeout=15,
         )
         for line in sr.stdout.splitlines():
             p = _split_fields(line, 3)
@@ -547,7 +522,7 @@ class WifiInternalApp:
                 continue
             ssid = p[0].strip()
             if not ssid or ssid == HOTSPOT_SSID:
-                continue  # never offer our own hotspot as something to join
+                continue
             try:
                 sig = int(p[1])
             except ValueError:
@@ -559,28 +534,84 @@ class WifiInternalApp:
                     ssid=ssid,
                     signal=max(0, min(100, sig)),
                     security=sec if protected else "Open",
-                    saved_uuid=saved.get(ssid, ""),
                     protected=protected,
+                    in_range=True,
                 )
+        return nets
 
-        # Mark active connection from helper status; include it even if scan missed it.
-        if st.get("mode") == "client" and st.get("ssid"):
-            assid = st["ssid"]
-            ip = st.get("ip") or ""
-            if assid in nets:
-                nets[assid].active = True
-                nets[assid].ipv4 = ip
-                if not nets[assid].saved_uuid:
-                    nets[assid].saved_uuid = saved.get(assid, "")
-            else:
-                nets[assid] = WifiNetwork(
-                    ssid=assid, signal=100, security="Saved", active=True, ipv4=ip,
-                    saved_uuid=saved.get(assid, ""), protected=True,
-                )
+    def _saved_profiles(self) -> dict:
+        """ssid -> profile UUID for saved client-mode Wi-Fi profiles only."""
+        saved = {}
+        r = self._run(["/usr/bin/nmcli", "--terse", "--colors", "no", "-f", "NAME,UUID,TYPE", "connection", "show"], timeout=15)
+        uuids = []
+        for line in r.stdout.splitlines():
+            p = _split_fields(line, 3)
+            if len(p) == 3 and p[2] == "802-11-wireless" and p[0] != "shoebill-setup":
+                uuids.append(p[1])
+        for u in uuids:
+            try:
+                pr = self._run(["/usr/bin/nmcli", "--terse", "--colors", "no", "connection", "show", "uuid", u], timeout=8)
+            except Exception:
+                continue
+            ssid, mode = None, "infrastructure"
+            for l in pr.stdout.splitlines():
+                if l.startswith("802-11-wireless.ssid:"):
+                    ssid = l.split(":", 1)[1].strip().replace("\\:", ":")
+                elif l.startswith("802-11-wireless.mode:"):
+                    mode = l.split(":", 1)[1].strip()
+            if ssid and mode != "ap" and ssid not in saved:
+                saved[ssid] = u
+        return saved
 
-        out = sorted(nets.values(), key=lambda n: (not n.active, -n.signal, n.ssid.lower()))[:10]
+    def _collect_saved(self, skip_ssids=frozenset()):
+        st = self._radio_status()
+        if st.get("mode") == "hotspot":
+            with self._lock:
+                self.state.networks = []
+            return
+        saved = self._saved_profiles()
+        scan = self._scan_nearby()
+        active_ssid = st.get("ssid") if st.get("mode") == "client" else None
+        ip = st.get("ip") or ""
+
+        out = []
+        for ssid, uuid in saved.items():
+            if ssid in skip_ssids:
+                continue
+            s = scan.get(ssid)
+            is_active = ssid == active_ssid
+            out.append(WifiNetwork(
+                ssid=ssid,
+                signal=s.signal if s else 0,
+                security=(s.security if s else "Saved"),
+                active=is_active,
+                ipv4=ip if is_active else "",
+                saved_uuid=uuid,
+                protected=s.protected if s else True,
+                in_range=(s is not None or is_active),
+            ))
+        # Active Wi-Fi that somehow has no saved profile still shows so it can be seen.
+        if active_ssid and active_ssid not in [n.ssid for n in out] and active_ssid not in skip_ssids:
+            out.append(WifiNetwork(ssid=active_ssid, signal=100, active=True, ipv4=ip, in_range=True))
+
+        out.sort(key=lambda n: (not n.active, -n.signal, n.ssid.lower()))
         with self._lock:
             self.state.networks = out
-            rows = self._rows()
-            self.state.selected_index = min(self.state.selected_index, max(len(rows) - 1, 0))
             self.state.last_refresh_at = time.time()
+
+    def _load_available(self):
+        st = self._radio_status()
+        if st.get("mode") == "hotspot":
+            avail = []
+        else:
+            nets = self._scan_nearby()
+            avail = sorted(nets.values(), key=lambda n: (-n.signal, n.ssid.lower()))[:12]
+        with self._lock:
+            if self.state.screen != "avail":
+                self.state.busy = False
+                return
+            self.state.available = avail
+            self.state.busy = False
+            self.state.status = "Hold select to pick" if avail else "None found; use Not listed"
+            self.state.selected_index = 2 if avail else 1
+            self._mark_dirty()
