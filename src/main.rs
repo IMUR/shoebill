@@ -288,6 +288,7 @@ async fn run(args: &Args) -> Result<()> {
     }
     db.ensure_builtin_source(&cfg.capture)?;
     db.sync_command_sources(&cfg.command_sources)?;
+    db.enforce_source_limit(cfg.detection.max_sources)?;
     let names = names::Names::load(&cfg.paths.model_dir, &cfg.site.language);
     if names.len() == 0 {
         tracing::warn!("no bird names found in {}: names will be scientific only", cfg.paths.model_dir.display());

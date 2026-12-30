@@ -334,17 +334,12 @@ async fn command_source_checks(cfg: &Config, r: &mut Report) {
         Ok(db) => db,
         Err(e) => return r.warn("microphones", format!("cannot read {}: {e:#}", cfg.shoebill_db().display())),
     };
-    let sources = db.sources().unwrap_or_default();
-    let declared: Vec<_> = sources.iter().filter(|s| !s.removed && s.kind == "command").collect();
-    if declared.is_empty() {
-        return;
-    }
-    for s in declared {
-        if !s.enabled {
-            r.warn("microphone", format!("{} (microphone {}) is declared but switched off", s.name, s.id));
+    let enabled_by_name = db.sources().unwrap_or_default().into_iter().map(|s| (s.name, s.enabled)).collect::<std::collections::HashMap<_, _>>();
+    for s in &cfg.command_sources {
+        if enabled_by_name.get(s.name.trim()) == Some(&false) {
+            r.warn("microphone", format!("{} is declared but switched off", s.name));
             continue;
         }
-        let line = s.command.clone();
-        probe_mic(r, &format!("microphone {}: {}", s.id, s.name), &line, s.channels.max(1) as usize).await;
+        probe_mic(r, &format!("command source: {}", s.name), &s.command, s.channels.max(1) as usize).await;
     }
 }

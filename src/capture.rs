@@ -63,8 +63,8 @@ fn announce(app: &App, rt: &SourceRuntime) {
 
 /// Kill the child and everything it started. The child leads its own process
 /// group, so one signal reaches the whole tree; no grandchild is left behind.
-async fn stop_child(child: &mut tokio::process::Child) {
-    if let Some(id) = child.id() {
+async fn stop_child(_child: &mut tokio::process::Child, process_group: Option<u32>) {
+    if let Some(id) = process_group {
         #[cfg(unix)]
         unsafe {
             libc::kill(-(id as libc::pid_t), libc::SIGKILL);
@@ -116,7 +116,10 @@ async fn source_task(app: Arc<App>, rt: Arc<SourceRuntime>, watchdog: Duration) 
                 rt.ring.lock().unwrap().release();
                 continue;
             }
-            Ok(Stop::Restart) => continue,
+            Ok(Stop::Restart) => {
+                // A stalled child gets the same three-second breathing space
+                // as a failed one instead of tight-looping a slow starter.
+            }
             Ok(Stop::Ended(msg)) => {
                 // Off may have raced with stdout closing. The latest watch
                 // value wins, so an intentional stop never becomes an error.
@@ -171,6 +174,9 @@ async fn run_once(
     #[cfg(unix)]
     command.process_group(0);
     let mut child = command.spawn()?;
+    // Retain the group id even if the direct shell exits before cleanup; its
+    // grandchildren may still be holding the pipes open.
+    let process_group = child.id();
     let mut out = child.stdout.take().expect("piped stdout");
     let mut err = child.stderr.take().expect("piped stderr");
     let stderr_task = tokio::spawn(async move {
@@ -197,7 +203,7 @@ async fn run_once(
             changed = enabled.changed() => {
                 changed?;
                 if !*enabled.borrow_and_update() {
-                    stop_child(&mut child).await;
+                    stop_child(&mut child, process_group).await;
                     child.kill().await?;
                     stderr_task.abort();
                     return Ok(Stop::Off);
@@ -205,14 +211,14 @@ async fn run_once(
                 continue;
             }
             _ = rt.restart.notified() => {
-                stop_child(&mut child).await;
+                stop_child(&mut child, process_group).await;
                 child.kill().await?;
                 stderr_task.abort();
                 return Ok(Stop::Restart);
             }
             _ = tokio::time::sleep_until(last_byte + watchdog), if watched => {
                 tracing::warn!("microphone {} sent nothing for {} s; restarting it", rt.record.id, watchdog.as_secs());
-                stop_child(&mut child).await;
+                stop_child(&mut child, process_group).await;
                 child.kill().await?;
                 stderr_task.abort();
                 {
@@ -379,7 +385,7 @@ mod tests {
             .expect("capture did not follow the source switch");
         };
         rt.enabled.send_replace(true);
-    
+
         wait_for(true).await;
         assert!(rt.ring.lock().unwrap().total > 0, "audio lands in the source's own ring");
 

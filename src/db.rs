@@ -534,6 +534,18 @@ impl Db {
         Ok(c.execute("UPDATE sources SET enabled = ?2 WHERE id = ?1 AND removed = 0", params![id, enabled])? > 0)
     }
 
+    /// Apply the same source limit at boot that the API applies to toggles.
+    /// Lowest ids stay on; excess rows are switched off, not removed.
+    pub fn enforce_source_limit(&self, max_sources: u8) -> Result<()> {
+        let c = self.state.lock().unwrap();
+        let mut st = c.prepare("SELECT id FROM sources WHERE removed = 0 AND enabled = 1 ORDER BY id")?;
+        let ids = st.query_map([], |r| r.get::<_, i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        for id in ids.into_iter().skip(max_sources as usize) {
+            c.execute("UPDATE sources SET enabled = 0 WHERE id = ?1", [id])?;
+        }
+        Ok(())
+    }
+
     /// Every source's name, removed ones included, so old detections and
     /// links still show the microphone they were heard on (SB-34).
     pub fn source_names(&self) -> HashMap<i64, String> {
@@ -767,6 +779,10 @@ mod tests {
         db.sync_command_sources(&wanted).unwrap();
         let back = db.sources().unwrap().into_iter().find(|s| s.id == 3).unwrap();
         assert!(!back.removed && back.enabled);
+        db.set_source_enabled(1, true).unwrap();
+        db.enforce_source_limit(2).unwrap();
+        let enabled = db.sources().unwrap().into_iter().filter(|s| s.enabled).map(|s| s.id).collect::<Vec<_>>();
+        assert_eq!(enabled, [1, 2], "boot applies the same two-source limit as the API");
         let after: Vec<String> = {
             let c = db.birds.lock().unwrap();
             let mut st = c.prepare("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name").unwrap();

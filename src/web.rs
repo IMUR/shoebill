@@ -370,7 +370,8 @@ async fn status(State(app): S) -> Json<Value> {
     let capture_enabled = full && source1_enabled;
     let any_enabled = sources.sources.iter().any(|s| s.enabled);
     let hearing_audio = capture_enabled && ok && silent_for.map(|s| s < 5).unwrap_or(false);
-    let listening = hearing_audio && st.worker_ok && loaded;
+    let any_hearing = sources.sources.iter().any(|s| s.enabled && s.ok && s.silent_seconds.map(|silent| silent < 5).unwrap_or(false));
+    let listening = any_hearing && st.worker_ok && loaded;
     let problem = if !capture_enabled {
         String::new()
     } else if !hearing_audio {
@@ -403,7 +404,8 @@ async fn status(State(app): S) -> Json<Value> {
                     "last_score_ms": st.last_score_ms, "peak_mb": st.worker_peak_mb, "xnnpack": cfg.worker.xnnpack },
         "pipeline": { "last_chunk": st.last_chunk, "chunks": st.chunks, "dropped_chunks": st.dropped_chunks,
                       "dropped_by_source": dropped_by_source, "chunk_seconds": cfg.detection.chunk_seconds },
-        "live": cfg.live.enabled && full && any_enabled,
+        "live": cfg.live.enabled && capture_enabled,
+        "live_any": cfg.live.enabled && full && any_enabled,
         "https": app.https.load(std::sync::atomic::Ordering::Relaxed),
         "public_url": cfg.server.public_url,
         "today": app::today(),
@@ -1498,6 +1500,26 @@ mod tests {
         assert_eq!(body["pipeline"]["dropped_chunks"], 4);
         assert_eq!(body["pipeline"]["dropped_by_source"]["2"], 4);
         assert_eq!(body["pipeline"]["dropped_by_source"]["1"], 0);
+    }
+
+    #[tokio::test]
+    async fn a_second_source_can_make_the_device_listening_while_the_builtin_is_off() {
+        let w = crate::testkit::empty("second-source-listening");
+        w.app.cfg.write().unwrap().capture.enabled = true;
+        let second = crate::testkit::add_command_source(&w, 2, "Garden", "cmd-a", 1, true);
+        let rt2 = w.app.source_runtime(second).unwrap();
+        rt2.enabled.send_replace(true);
+        {
+            let mut st = rt2.status.lock().unwrap();
+            st.ok = true;
+            st.last_audio = Some(std::time::Instant::now());
+        }
+        w.app.status.lock().unwrap().worker_ok = true;
+        let (status, _, body) = send(&w, "GET", "/api/status", None, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["capture"]["enabled"], false, "source 1 remains off in its own block");
+        assert_eq!(body["sources"][1]["ok"], true);
+        assert_eq!(body["listening"], true, "the healthy second source counts as listening");
     }
 
     #[tokio::test]

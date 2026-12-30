@@ -43,7 +43,10 @@ export interface Status {
     dropped_by_source?: Record<string, number>;
     chunk_seconds: number;
   };
+  /** Whether source 1 live audio is available (the original status meaning). */
   live: boolean;
+  /** Whether any enabled source can provide live audio. */
+  live_any: boolean;
   https: boolean;
   public_url: string;
   /** The device's own date, `YYYY-MM-DD`. Use this, not the browser's, for "today". */

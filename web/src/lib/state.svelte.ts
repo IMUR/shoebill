@@ -51,7 +51,7 @@ class App {
     if (!s || this.offline || s.mode !== 'full' || s.listening || this.allOff) return false;
     const on = s.sources.filter((x) => x.enabled);
     if (on.length === 0) return false;
-    const mics = on.some((x) => x.error !== '') || on.every((x) => (x.silent_seconds ?? Infinity) >= 60);
+    const mics = on.some((x) => x.error !== '' || (x.silent_seconds ?? Infinity) >= 60);
     return mics || s.worker.error !== '' || s.uptime_seconds > 60;
   });
 

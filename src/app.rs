@@ -131,6 +131,9 @@ pub struct Species {
 /// returns none, so a clip waiting on a freed ring gives up cleanly.
 pub struct Ring {
     buf: Vec<i16>,
+    /// Changes whenever the buffer is reallocated or a gap is marked. Clip
+    /// jobs use it to refuse cutting audio from a different capture lifetime.
+    generation: u64,
     /// Samples written since the ring was created (or released and re-created).
     pub total: u64,
     /// Where the current unbroken stretch of audio began.
@@ -140,24 +143,30 @@ pub struct Ring {
 
 impl Ring {
     pub fn new() -> Ring {
-        Ring { buf: vec![0; RING_SECONDS * RATE as usize], total: 0, epoch: 0, last_push: SystemTime::now() }
+        Ring { buf: vec![0; RING_SECONDS * RATE as usize], generation: 0, total: 0, epoch: 0, last_push: SystemTime::now() }
     }
 
     /// An empty ring that holds no buffer.
     pub fn released() -> Ring {
-        Ring { buf: Vec::new(), total: 0, epoch: 0, last_push: SystemTime::now() }
+        Ring { buf: Vec::new(), generation: 0, total: 0, epoch: 0, last_push: SystemTime::now() }
     }
 
     /// Take the memory back before (re)starting capture.
     pub fn allocate(&mut self) {
         if self.buf.is_empty() {
-            *self = Ring::new();
+            let generation = self.generation + 1;
+            *self = Ring { generation, ..Ring::new() };
         }
     }
 
     /// Give the memory back: the source is off.
     pub fn release(&mut self) {
-        *self = Ring::released();
+        let generation = self.generation + 1;
+        *self = Ring { generation, ..Ring::released() };
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     fn live(&self) -> bool {
@@ -184,6 +193,7 @@ impl Ring {
     /// Called when capture (re)starts: audio before this point is not contiguous with what follows.
     pub fn mark_gap(&mut self) {
         self.epoch = self.total;
+        self.generation += 1;
     }
 
     pub fn oldest(&self) -> u64 {
@@ -220,7 +230,16 @@ impl App {
         // copies the file's credentials into the database.
         let signin = crate::signin::Signin::load(&db, &cfg.auth.user, &cfg.auth.password);
         let mut sources = BTreeMap::new();
-        for record in db.sources().unwrap_or_default().into_iter().filter(|s| !s.removed) {
+        let records = match db.sources() {
+            Ok(records) => records,
+            Err(e) => {
+                // Never disguise a startup database failure as a deliberate
+                // all-microphones-off configuration.
+                tracing::error!("could not load microphone sources: {e:#}");
+                Vec::new()
+            }
+        };
+        for record in records.into_iter().filter(|s| !s.removed) {
             sources.insert(record.id, SourceRuntime::new(record));
         }
         // Source 1's watch lives in the registry; the named field is a second
@@ -339,9 +358,11 @@ mod tests {
     #[test]
     fn a_released_ring_holds_nothing_until_reallocated() {
         let mut r = Ring::new();
+        let initial = r.generation();
         r.push(&[1, 2, 3]);
         assert_eq!(r.total, 3);
         r.release();
+        assert!(r.generation() > initial, "a clip from the old lifetime must be refused");
         assert_eq!(r.total, 0);
         assert!(r.get(0, 3).is_empty());
         r.push(&[4, 5]);
@@ -351,5 +372,8 @@ mod tests {
         r.push(&[6, 7, 8]);
         assert_eq!(r.total, 3);
         assert_eq!(r.get(0, 3), vec![6, 7, 8]);
+        let before_gap = r.generation();
+        r.mark_gap();
+        assert!(r.generation() > before_gap, "a restart gap also invalidates pending clips");
     }
 }

@@ -14,6 +14,7 @@
     verdict: 'kept' | 'below' | 'ignored' | 'not_local';
   }
   interface Hearing {
+    source: number;
     ts: string;
     cutoff: number;
     slices: { human: boolean; top: Score[] }[];
@@ -26,8 +27,8 @@
   const watchedId = $derived(watched?.id ?? 1);
   const snapshot = useLoad(() => get<Hearing | null>(`/api/hearing?source=${watchedId}`), { on: ['hearing'] });
   let latest = $state<Hearing | null>(null);
-  $effect(() => on('hearing', (data: Hearing) => (latest = data)));
-  let hearing = $derived(latest && (!snapshot.data || latest.ts >= snapshot.data.ts) ? latest : snapshot.data);
+  $effect(() => on('hearing', (data: Hearing) => { if (data.source === watchedId) latest = data; }));
+  let hearing = $derived(latest && latest.source === watchedId && (!snapshot.data || latest.ts >= snapshot.data.ts) ? latest : snapshot.data);
 
   // Only the strongest match per bird in the most recent stretch of audio.
   // Slices containing voices are never saved, regardless of the score.
@@ -142,9 +143,9 @@
 <section class="card pad col live">
   <div class="row">
     <span class="label grow">Live{watched && status.sources.length > 1 ? ` · ${watched.name}` : ''}</span>
-    {#if status.live}<span class="mono tiny muted">last 15 seconds</span>{/if}
+    {#if status.live_any}<span class="mono tiny muted">last 15 seconds</span>{/if}
   </div>
-  {#if status.live}
+  {#if status.live_any}
     <div class="plot">
       <canvas use:stream={watchedId} width="450" height="180" aria-label="Live spectrogram"></canvas>
       {#if !hasAudio}<span class="waiting muted small">Nothing to show.</span>{/if}

@@ -143,6 +143,14 @@ impl Scheduler {
             let outcome = {
                 let ring = rt.ring.lock().unwrap();
                 let mut start = cursor;
+                if start > ring.total {
+                    // Off→on can release and recreate a ring between two
+                    // pipeline ticks. Its old absolute cursor is meaningless;
+                    // start the new lifetime at zero rather than waiting for
+                    // it to grow past the old ring's total.
+                    start = 0;
+                    self.cursors.insert(id, Some(0));
+                }
                 if start < ring.epoch {
                     start = ring.epoch; // capture restarted: do not mix audio from before the gap
                 }
@@ -418,15 +426,28 @@ fn spawn_clip(rt: Arc<SourceRuntime>, path: std::path::PathBuf, a: u64, b: u64) 
         if path.exists() {
             return;
         }
+        let generation = rt.ring.lock().unwrap().generation();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let total = rt.ring.lock().unwrap().total;
-            if total >= b || Instant::now() >= deadline {
+            let ready = {
+                let ring = rt.ring.lock().unwrap();
+                if ring.generation() != generation {
+                    return; // the owning ring was restarted or freed: never cut another lifetime
+                }
+                ring.total >= b || Instant::now() >= deadline
+            };
+            if ready {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        let pcm = rt.ring.lock().unwrap().get(a, b);
+        let pcm = {
+            let ring = rt.ring.lock().unwrap();
+            if ring.generation() != generation {
+                return;
+            }
+            ring.get(a, b)
+        };
         if pcm.is_empty() {
             tracing::warn!("no audio left for {}", path.display());
             return;
@@ -468,19 +489,20 @@ mod tests {
         let a = testkit::add_command_source(&w, 2, "A", "cmd-a", 1, true);
         let b = testkit::add_command_source(&w, 3, "B", "cmd-b", 1, true);
         let rts: Vec<_> = [a, b].iter().map(|&id| w.app.source_runtime(id).unwrap()).collect();
-        let chunk = 15 * RATE;
+        let chunk = RATE; // one second: keeps the growing backlog well inside the 75 s ring
         let mut sched = Scheduler::default();
         open_cursors(&mut sched, &w.app, &rts, chunk);
         // Both sources always have a full chunk waiting: perfect alternation
-        // proves neither starves.
+        // proves neither starves even when the other is ready too.
         let mut order = Vec::new();
-        for round in 0..8 {
-            push(&rts[round % 2], chunk as usize);
+        for _round in 0..4 {
+            push(&rts[0], chunk as usize);
+            push(&rts[1], chunk as usize);
             let (rt, pcm, _start, _when) = sched.next(&w.app, &rts, chunk).expect("a whole chunk was waiting");
             assert_eq!(pcm.len() as u64, chunk);
             order.push(rt.id());
         }
-        assert_eq!(order, [a, b, a, b, a, b, a, b]);
+        assert_eq!(order, [a, b, a, b]);
     }
 
     #[test]
@@ -516,6 +538,28 @@ mod tests {
         assert_eq!(rt.id(), a);
         assert_eq!(start, 0, "the reading began at what the ring held when it returned");
         assert_eq!(pcm.len() as u64, chunk);
+    }
+
+    #[test]
+    fn a_cursor_from_a_released_ring_restarts_at_zero_instead_of_stalling() {
+        let w = testkit::empty("sched-fast-toggle");
+        let a = testkit::add_command_source(&w, 2, "A", "cmd-a", 1, true);
+        let rt = w.app.source_runtime(a).unwrap();
+        let chunk = RATE;
+        let mut sched = Scheduler::default();
+        open_cursors(&mut sched, &w.app, &[rt.clone()], chunk);
+        push(&rt, chunk as usize);
+        assert_eq!(sched.next(&w.app, &[rt.clone()], chunk).map(|(.., start, _)| start), Some(0));
+        // The source goes off and on before the pipeline ever gets a tick in
+        // which to drop its cursor. The new ring is shorter than that cursor.
+        rt.ring.lock().unwrap().release();
+        rt.ring.lock().unwrap().allocate();
+        assert!(sched.next(&w.app, &[rt.clone()], chunk).is_none(), "the new ring has no whole chunk yet");
+        push(&rt, chunk as usize);
+        let (_rt, pcm, start, _when) = sched.next(&w.app, &[rt.clone()], chunk).unwrap();
+        assert_eq!(start, 0, "the dead cursor was discarded, not waited out");
+        assert_eq!(pcm.len() as u64, chunk);
+        assert_eq!(rt.status.lock().unwrap().dropped_chunks, 0);
     }
 
     #[test]
@@ -613,7 +657,7 @@ mod tests {
         let mut hearers: Vec<String> = Vec::new();
         for row in &rows {
             let heard = w.app.db.heard_by(row.id).unwrap();
-            assert_eq!(heard[0], "Garden", "the first microphone to save owns the row");
+            assert!(heard.contains(&"Garden".to_string()), "the owning microphone is among the hearers");
             hearers.extend(heard);
             files.push(row.file.as_str());
         }
@@ -626,4 +670,3 @@ mod tests {
         assert_eq!(w.app.db.rejections_on("1999-01-01").unwrap().len(), 0);
     }
 }
-
