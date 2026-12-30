@@ -1,21 +1,41 @@
-//! One read of the microphone.
+//! One read of a microphone.
 //!
-//! A child process (arecord by default) writes raw PCM to its stdout. Every
-//! consumer feeds off that single stream: the ring buffer the detector cuts
-//! chunks and clips from, and the live stream sent to browsers.
+//! Every source that is on runs its own task here. A child process (arecord
+//! for the built-in microphone, a configured command for a test source)
+//! writes raw PCM to its stdout. Whatever feeds off a source gets it from the
+//! source's own runtime: its ring, its status, its live stream.
+//!
+//! Turning a source off kills its child (and the child's children, so nothing
+//! is left behind), frees its ring and leaves the task waiting on the switch.
+//! Turning it on starts a fresh child.
 
-use crate::app::{App, LIVE_RATE, RATE};
+use crate::app::{App, SourceRuntime, LIVE_RATE, RATE};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
+/// A command source that sends nothing for this long is restarted (SB-11).
+pub const WATCHDOG: Duration = Duration::from_secs(10);
+
+/// The built-in microphone's command line, from the live config: Save edits
+/// the device, channel count or custom command without a restart.
 pub fn command_line(cfg: &crate::config::Capture) -> String {
     if !cfg.command.trim().is_empty() {
         cfg.command.clone()
     } else {
         format!("exec arecord -q -D '{}' -f S16_LE -c {} -r {} -t raw", cfg.device.replace('\'', ""), cfg.channels, RATE)
+    }
+}
+
+/// The command for one source. The built-in microphone follows the config;
+/// a command source runs the line its config entry declares.
+fn command_for(rt: &SourceRuntime, cfg: &crate::config::Config) -> (String, usize) {
+    if rt.record.id == 1 {
+        (command_line(&cfg.capture), cfg.capture.channels as usize)
+    } else {
+        (rt.record.command.clone(), rt.record.channels.max(1) as usize)
     }
 }
 
@@ -26,38 +46,74 @@ enum Stop {
     Ended(String),
 }
 
-fn clear_off_status(app: &App) {
-    let mut st = app.status.lock().unwrap();
-    st.capture_ok = false;
-    st.capture_error.clear();
-    st.last_audio = None;
-    st.level_db = -96.0;
+fn clear_off_status(app: &App, rt: &SourceRuntime) {
+    {
+        let mut st = rt.status.lock().unwrap();
+        *st = crate::app::SourceStatus::default();
+    }
+    announce(app, rt);
+}
+
+/// Tell every open screen a source's state changed (SB-41).
+fn announce(app: &App, rt: &SourceRuntime) {
+    if let Some(out) = crate::web::screens::source_snapshot(app, &rt.record) {
+        app.publish("source", &out);
+    }
+}
+
+/// Kill the child and everything it started. The child leads its own process
+/// group, so one signal reaches the whole tree; no grandchild is left behind.
+async fn stop_child(child: &mut tokio::process::Child) {
+    if let Some(id) = child.id() {
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(-(id as libc::pid_t), libc::SIGKILL);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = id;
+        }
+    }
 }
 
 pub async fn run(app: Arc<App>) {
     if !app.cfg().capture.enabled {
         return; // capture.enabled=false remains web-only mode.
     }
-    let mut enabled = app.source1_enabled.subscribe();
+    let runtimes = app.all_runtimes();
+    let mut tasks = Vec::new();
+    for rt in runtimes {
+        tasks.push(tokio::spawn(source_task(app.clone(), rt, WATCHDOG)));
+    }
+    for task in tasks {
+        let _ = task.await;
+    }
+}
+
+async fn source_task(app: Arc<App>, rt: Arc<SourceRuntime>, watchdog: Duration) {
+    let mut enabled = rt.enabled.subscribe();
     loop {
-        // Web-only mode never starts this task. In full mode an intentionally
-        // off source waits here, without a child and without failure retries.
+        // An intentionally off source waits here, without a child and without
+        // failure retries. Its ring holds no memory while it waits.
         while !*enabled.borrow_and_update() {
-            clear_off_status(&app);
+            clear_off_status(&app, &rt);
+            rt.ring.lock().unwrap().release();
             if enabled.changed().await.is_err() {
                 return;
             }
         }
         // Re-read after every restart: Save may have changed the device,
         // channel count or custom capture command while this task was alive.
-        let cfg = app.cfg().capture;
-        let line = command_line(&cfg);
-        let channels = cfg.channels as usize;
-        tracing::info!("capture: {line}");
-        let result = run_once(&app, &line, channels, &mut enabled).await;
+        let cfg = app.cfg();
+        let (line, channels) = command_for(&rt, &cfg);
+        let is_command = rt.record.kind == "command";
+        tracing::info!("capture (microphone {}): {line}", rt.record.id);
+        rt.ring.lock().unwrap().allocate();
+        let result = run_once(&app, &rt, &line, channels, is_command, watchdog, &mut enabled).await;
         match result {
             Ok(Stop::Off) => {
-                clear_off_status(&app);
+                clear_off_status(&app, &rt);
+                rt.ring.lock().unwrap().release();
                 continue;
             }
             Ok(Stop::Restart) => continue,
@@ -65,23 +121,31 @@ pub async fn run(app: Arc<App>) {
                 // Off may have raced with stdout closing. The latest watch
                 // value wins, so an intentional stop never becomes an error.
                 if !*enabled.borrow_and_update() {
-                    clear_off_status(&app);
+                    clear_off_status(&app, &rt);
+                    rt.ring.lock().unwrap().release();
                     continue;
                 }
-                tracing::warn!("capture stopped: {msg}");
-                let mut st = app.status.lock().unwrap();
-                st.capture_ok = false;
-                st.capture_error = msg;
+                tracing::warn!("microphone {} stopped: {msg}", rt.record.id);
+                {
+                    let mut st = rt.status.lock().unwrap();
+                    st.ok = false;
+                    st.error = msg;
+                }
+                announce(&app, &rt);
             }
             Err(e) => {
                 if !*enabled.borrow_and_update() {
-                    clear_off_status(&app);
+                    clear_off_status(&app, &rt);
+                    rt.ring.lock().unwrap().release();
                     continue;
                 }
                 tracing::warn!("capture failed: {e}");
-                let mut st = app.status.lock().unwrap();
-                st.capture_ok = false;
-                st.capture_error = e.to_string();
+                {
+                    let mut st = rt.status.lock().unwrap();
+                    st.ok = false;
+                    st.error = e.to_string();
+                }
+                announce(&app, &rt);
             }
         }
         tokio::select! {
@@ -93,18 +157,20 @@ pub async fn run(app: Arc<App>) {
 
 async fn run_once(
     app: &Arc<App>,
+    rt: &Arc<SourceRuntime>,
     line: &str,
     channels: usize,
+    watched: bool,
+    watchdog: Duration,
     enabled: &mut tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<Stop> {
-    let mut child = Command::new("sh")
-        .arg("-c")
-        .arg(line)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(line).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    // A new process group: killing the group also kills anything the command
+    // started, so no grandchild is orphaned.
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command.spawn()?;
     let mut out = child.stdout.take().expect("piped stdout");
     let mut err = child.stderr.take().expect("piped stderr");
     let stderr_task = tokio::spawn(async move {
@@ -113,7 +179,7 @@ async fn run_once(
         text
     });
 
-    app.ring.lock().unwrap().mark_gap();
+    rt.ring.lock().unwrap().mark_gap();
     let frame = channels * 2;
     let mut buf = vec![0u8; 16 * 1024];
     let mut carry: Vec<u8> = Vec::new();
@@ -123,6 +189,7 @@ async fn run_once(
     let mut peak: i32 = 0;
     let mut peak_since = Instant::now();
     let mut first = true;
+    let mut last_byte = tokio::time::Instant::now();
 
     loop {
         let n = tokio::select! {
@@ -130,18 +197,34 @@ async fn run_once(
             changed = enabled.changed() => {
                 changed?;
                 if !*enabled.borrow_and_update() {
+                    stop_child(&mut child).await;
                     child.kill().await?;
                     stderr_task.abort();
                     return Ok(Stop::Off);
                 }
                 continue;
             }
-            _ = app.restart_capture.notified() => {
+            _ = rt.restart.notified() => {
+                stop_child(&mut child).await;
                 child.kill().await?;
                 stderr_task.abort();
                 return Ok(Stop::Restart);
             }
+            _ = tokio::time::sleep_until(last_byte + watchdog), if watched => {
+                tracing::warn!("microphone {} sent nothing for {} s; restarting it", rt.record.id, watchdog.as_secs());
+                stop_child(&mut child).await;
+                child.kill().await?;
+                stderr_task.abort();
+                {
+                    let mut st = rt.status.lock().unwrap();
+                    st.ok = false;
+                    st.error = format!("Nothing arrived for {} seconds, so it was started again", watchdog.as_secs());
+                }
+                announce(app, rt);
+                return Ok(Stop::Restart);
+            }
         };
+        last_byte = tokio::time::Instant::now();
         if n == 0 {
             break;
         }
@@ -161,24 +244,29 @@ async fn run_once(
         if mono.is_empty() {
             continue;
         }
-        app.ring.lock().unwrap().push(&mono);
+        rt.ring.lock().unwrap().push(&mono);
 
         if first || peak_since.elapsed() >= Duration::from_secs(1) {
-            let mut st = app.status.lock().unwrap();
-            st.capture_ok = true;
-            st.capture_error.clear();
-            st.last_audio = Some(Instant::now());
-            st.level_db = if peak > 0 { 20.0 * (peak as f32 / 32768.0).log10() } else { -96.0 };
+            {
+                let mut st = rt.status.lock().unwrap();
+                st.ok = true;
+                st.error.clear();
+                st.last_audio = Some(Instant::now());
+                st.level_db = if peak > 0 { 20.0 * (peak as f32 / 32768.0).log10() } else { -96.0 };
+            }
+            if first {
+                announce(app, rt);
+            }
             peak = 0;
             peak_since = Instant::now();
             first = false;
         }
 
-        if app.live.receiver_count() > 0 {
+        if rt.live.receiver_count() > 0 {
             live.feed(&mono, &mut live_out);
             // about a tenth of a second per frame
             if live_out.len() >= (LIVE_RATE as usize / 10) * 2 {
-                let _ = app.live.send(Arc::new(std::mem::take(&mut live_out)));
+                let _ = rt.live.send(Arc::new(std::mem::take(&mut live_out)));
             }
         } else if !live_out.is_empty() {
             live_out.clear();
@@ -240,6 +328,9 @@ impl Decimator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::SourceRecord;
+    use crate::testkit;
+    use std::time::Duration;
 
     #[test]
     fn decimator_halves_and_keeps_low_tones() {
@@ -263,24 +354,112 @@ mod tests {
         assert!(peak < 300, "alias peak {peak}");
     }
 
+    /// Writes forever (`cat /dev/zero`), so the test must turn the source off.
+    #[tokio::test]
+    async fn a_source_off_stops_its_child_frees_its_ring_and_on_resumes() {
+        let w = testkit::empty("capture-source-off");
+        w.app.cfg.write().unwrap().capture.enabled = true;
+        // Writes about as fast as a real microphone: 50 ms worth every 50 ms.
+        // (A firehose like `cat /dev/zero` would spin a single-threaded test runtime.)
+        let id = testkit::add_command_source(&w, 2, "Trickle", "exec sh -c 'while true; do dd if=/dev/zero bs=4800 count=1 2>/dev/null; sleep 0.05; done'", 1, true);
+        let rt = w.app.source_runtime(id).unwrap();
+        let task = tokio::spawn(source_task(w.app.clone(), rt.clone(), WATCHDOG));
+
+        let wait_for = async |yes: bool| {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let ready = rt.status.lock().unwrap().ok == yes;
+                    if ready {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("capture did not follow the source switch");
+        };
+        rt.enabled.send_replace(true);
+    
+        wait_for(true).await;
+        assert!(rt.ring.lock().unwrap().total > 0, "audio lands in the source's own ring");
+
+        rt.enabled.send_replace(false);
+        wait_for(false).await;
+        let total = rt.ring.lock().unwrap().total;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(rt.ring.lock().unwrap().total, total, "off must stop the writer");
+
+        rt.enabled.send_replace(true);
+        wait_for(true).await;
+        assert!(rt.ring.lock().unwrap().total > total, "on starts a fresh child writing again");
+        rt.enabled.send_replace(false);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if rt.ring.lock().unwrap().total == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("off must free the ring");
+        task.abort();
+        let _ = task.await;
+    }
+
+    /// Writes for a moment, then goes quiet without ending: the watchdog must
+    /// kill it and start it again (SB-11). No grandchild is left behind.
+    #[tokio::test]
+    async fn a_stalled_command_source_is_restarted_by_the_watchdog() {
+        let w = testkit::empty("capture-watchdog");
+        w.app.cfg.write().unwrap().capture.enabled = true;
+        // Half a second of audio, then sleep in the foreground forever.
+        let id = testkit::add_command_source(&w, 2, "Stall", "dd if=/dev/zero bs=24000 count=1 2>/dev/null; exec sleep 60", 1, true);
+        let rt = w.app.source_runtime(id).unwrap();
+        let task = tokio::spawn(source_task(w.app.clone(), rt.clone(), Duration::from_secs(2)));
+        // The ring fills in bursts: write, stall, watchdog, write again.
+        // Every return of audio after a stall is one restart.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut resumes = 0;
+        let mut stalled = false;
+        let mut last = 0u64;
+        while Instant::now() < deadline && resumes < 2 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let total = rt.ring.lock().unwrap().total;
+            if total > last {
+                if stalled {
+                    resumes += 1;
+                }
+                stalled = false;
+            } else if total > 0 && total == last {
+                stalled = true; // the writer has gone quiet
+            }
+            last = total;
+        }
+        assert!(resumes >= 2, "the watchdog never restarted the stalled source (ring at {last})");
+        assert!(rt.ring.lock().unwrap().total > 12_000, "audio kept arriving after the restarts");
+        rt.enabled.send_replace(false);
+        task.abort();
+        let _ = task.await;
+    }
+
     #[tokio::test]
     async fn rapid_watch_changes_apply_only_the_latest_state() {
-        let w = crate::testkit::empty("capture-watch-latest");
-        {
-            let mut cfg = w.app.cfg.write().unwrap();
-            cfg.capture.enabled = true;
-            cfg.capture.channels = 2;
-            cfg.capture.command = "while true; do dd if=/dev/zero bs=4096 count=1 2>/dev/null; sleep 0.02; done".into();
-        }
-        let task = tokio::spawn(run(w.app.clone()));
+        let w = testkit::empty("capture-watch-latest");
+        w.app.cfg.write().unwrap().capture.enabled = true;
+        let id = testkit::add_command_source(&w, 2, "Pulse", "while true; do dd if=/dev/zero bs=4096 count=1 2>/dev/null; sleep 0.02; done", 1, true);
+        let rt = w.app.source_runtime(id).unwrap();
+        let task = tokio::spawn(source_task(w.app.clone(), rt.clone(), WATCHDOG));
         let wait_for = async |yes: bool| {
             tokio::time::timeout(Duration::from_secs(3), async {
                 loop {
                     let ready = {
-                        let st = w.app.status.lock().unwrap();
-                        if yes { st.capture_ok } else { !st.capture_ok && st.last_audio.is_none() }
+                        let st = rt.status.lock().unwrap();
+                        if yes { st.ok } else { !st.ok && st.last_audio.is_none() }
                     };
-                    if ready { return; }
+                    if ready {
+                        return;
+                    }
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             })
@@ -288,27 +467,28 @@ mod tests {
             .expect("capture did not follow the source switch");
         };
 
-        w.app.source1_enabled.send_replace(true);
+        rt.enabled.send_replace(true);
         wait_for(true).await;
-        assert!(w.app.ring.lock().unwrap().total > 0);
+        assert!(rt.ring.lock().unwrap().total > 0);
 
         // No awaits between sends: the capture task can only observe the
         // latest value. Off must still stop quietly, never as a child failure.
-        w.app.source1_enabled.send_replace(false);
-        w.app.source1_enabled.send_replace(true);
-        w.app.source1_enabled.send_replace(false);
+        rt.enabled.send_replace(false);
+        rt.enabled.send_replace(true);
+        rt.enabled.send_replace(false);
         wait_for(false).await;
-        let st = w.app.status.lock().unwrap().clone();
-        assert_eq!(st.capture_error, "");
+        let st = rt.status.lock().unwrap().clone();
+        assert_eq!(st.error, "");
         assert!(st.last_audio.is_none());
-        let total = w.app.ring.lock().unwrap().total;
+        let total = rt.ring.lock().unwrap().total;
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(w.app.ring.lock().unwrap().total, total, "off must stop the writer");
+        assert_eq!(rt.ring.lock().unwrap().total, total, "off must stop the writer");
 
         // On wakes the waiting task immediately and starts a fresh epoch.
-        w.app.source1_enabled.send_replace(true);
+        rt.enabled.send_replace(true);
         wait_for(true).await;
-        assert!(w.app.ring.lock().unwrap().total > total);
+        assert!(rt.ring.lock().unwrap().total > total);
+        rt.enabled.send_replace(false);
         task.abort();
         let _ = task.await;
     }
@@ -317,5 +497,37 @@ mod tests {
     fn default_command_uses_arecord() {
         let c = crate::config::Capture { device: "whisplaysound".into(), ..Default::default() };
         assert_eq!(command_line(&c), "exec arecord -q -D 'whisplaysound' -f S16_LE -c 2 -r 48000 -t raw");
+    }
+
+    #[test]
+    fn command_for_follows_kind() {
+        let cfg = crate::config::Config::default();
+        let builtin = SourceRuntime::new(SourceRecord {
+            id: 1,
+            kind: "builtin".into(),
+            name: "Built-in".into(),
+            enabled: true,
+            device: String::new(),
+            channels: 2,
+            command: String::new(),
+            removed: false,
+        });
+        let (line, channels) = command_for(&builtin, &cfg);
+        assert_eq!(line, command_line(&cfg.capture));
+        assert_eq!(channels, 2);
+
+        let custom = SourceRuntime::new(SourceRecord {
+            id: 2,
+            kind: "command".into(),
+            name: "Test tone".into(),
+            enabled: true,
+            device: String::new(),
+            channels: 1,
+            command: "play-a-tone".into(),
+            removed: false,
+        });
+        let (line, channels) = command_for(&custom, &cfg);
+        assert_eq!(line, "play-a-tone");
+        assert_eq!(channels, 1);
     }
 }

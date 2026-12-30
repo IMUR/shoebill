@@ -22,6 +22,9 @@ pub struct Config {
     pub live: Live,
     pub notifications: Notifications,
     pub legacy: Legacy,
+    /// Extra test microphones that run a command instead of opening a device.
+    /// Declared here, they are stored in shoebill.db like any other source.
+    pub command_sources: Vec<CommandSource>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -136,6 +139,23 @@ impl Default for Capture {
     }
 }
 
+/// One `[[command_sources]]` entry: a named microphone fed by a command.
+/// For testing more than one microphone without extra hardware (SB-5).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CommandSource {
+    pub name: String,
+    /// Run with `sh -c`; it must write signed 16-bit little-endian PCM at
+    /// 48 kHz, `channels` channels, to stdout, and keep writing.
+    pub command: String,
+    pub channels: u16,
+}
+impl Default for CommandSource {
+    fn default() -> Self {
+        CommandSource { name: String::new(), command: String::new(), channels: 2 }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Worker {
@@ -190,10 +210,12 @@ pub struct Detection {
     /// Audio is scored in chunks of this many seconds (a multiple of 3).
     pub chunk_seconds: u32,
     pub privacy_threshold: f32,
+    /// How many microphones may listen at once (SB-6).
+    pub max_sources: u8,
 }
 impl Default for Detection {
     fn default() -> Self {
-        Detection { confidence: 0.7, sensitivity: 1.25, overlap: 0.0, chunk_seconds: 15, privacy_threshold: 0.0 }
+        Detection { confidence: 0.7, sensitivity: 1.25, overlap: 0.0, chunk_seconds: 15, privacy_threshold: 0.0, max_sources: 2 }
     }
 }
 
@@ -311,6 +333,26 @@ impl Config {
         if self.capture.channels == 0 || self.capture.channels > 8 {
             bail!("capture.channels must be between 1 and 8");
         }
+        if self.detection.max_sources == 0 || self.detection.max_sources > 8 {
+            bail!("detection.max_sources must be between 1 and 8");
+        }
+        let mut names: Vec<&str> = Vec::new();
+        for s in &self.command_sources {
+            if s.name.trim().is_empty() {
+                bail!("every [[command_sources]] entry needs a name");
+            }
+            if s.command.trim().is_empty() {
+                bail!("command source '{}' needs a command", s.name.trim());
+            }
+            if s.channels == 0 || s.channels > 8 {
+                bail!("command source '{}' needs channels between 1 and 8", s.name.trim());
+            }
+            let name = s.name.trim();
+            if names.contains(&name) {
+                bail!("two [[command_sources]] entries are named {name}");
+            }
+            names.push(name);
+        }
         if !self.server.https_listen.is_empty() {
             if self.server.https_listen.parse::<std::net::SocketAddr>().is_err() {
                 bail!("server.https_listen must look like 0.0.0.0:443");
@@ -407,5 +449,31 @@ mod tests {
         let mut c = Config::default();
         c.detection.chunk_seconds = 10;
         assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn command_sources_round_trip_and_validate() {
+        let text = "\
+[[command_sources]]\nname = 'Test tone'\ncommand = 'play tone'\nchannels = 1\n\
+[[command_sources]]\nname = 'Second'\ncommand = 'play another'\nchannels = 2\n";
+        let c: Config = toml::from_str(text).unwrap();
+        assert_eq!(c.command_sources.len(), 2);
+        assert_eq!((c.command_sources[0].name.as_str(), c.command_sources[0].channels), ("Test tone", 1));
+        assert_eq!(c.detection.max_sources, 2, "max_sources defaults to two");
+        c.validate().unwrap();
+        let back: Config = toml::from_str(&c.to_toml().unwrap()).unwrap();
+        assert_eq!(c, back);
+
+        let mut c = Config::default();
+        c.detection.max_sources = 0;
+        assert!(c.validate().is_err());
+        c.detection.max_sources = 2;
+        c.command_sources.push(CommandSource { name: "  ".into(), ..Default::default() });
+        assert!(c.validate().is_err(), "a command source needs a name");
+        c.command_sources[0].name = "X".into();
+        assert!(c.validate().is_err(), "a command source needs a command");
+        c.command_sources[0].command = "yes".into();
+        c.command_sources.push(CommandSource { name: "X".into(), command: "yes".into(), channels: 1 });
+        assert!(c.validate().is_err(), "names must be unique");
     }
 }

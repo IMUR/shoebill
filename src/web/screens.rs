@@ -31,6 +31,10 @@ use std::sync::Arc;
 /// Most rows in the "when each bird is heard" and "most heard" charts.
 const CHART_BIRDS: usize = 8;
 
+/// The name shown when a detection was saved before microphones were
+/// recorded, or when source 1's row is somehow missing.
+pub(crate) const BUILTIN_FALLBACK: &str = "This device\u{2019}s microphone";
+
 // ---- shared shapes ---------------------------------------------------------
 
 /// Where a bird stands against the list of birds expected at your location.
@@ -82,7 +86,9 @@ pub struct HourRow {
     pub hours: Vec<u32>,
 }
 
-/// One saved detection. `clip` is the address of its recording.
+/// One saved detection. `clip` is the address of its recording. `heard_by`
+/// names the microphones that heard it, best confidence first; a detection
+/// saved before microphones were recorded shows the built-in microphone.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS), ts(export, rename = "Detection"))]
 pub struct DetectionOut {
@@ -98,6 +104,7 @@ pub struct DetectionOut {
     pub sens: f64,
     pub file: String,
     pub clip: String,
+    pub heard_by: Vec<String>,
 }
 
 impl From<&Detection> for DetectionOut {
@@ -113,8 +120,16 @@ impl From<&Detection> for DetectionOut {
             sens: d.sens,
             file: d.file.clone(),
             clip: clip_url(d),
+            heard_by: Vec::new(),
         }
     }
+}
+
+/// A detection response with the microphones that heard it (SB-42).
+pub(crate) fn detection_out(app: &App, d: &Detection) -> DetectionOut {
+    let mut out = DetectionOut::from(d);
+    out.heard_by = app.db.heard_by(d.id).unwrap_or_else(|_| vec![BUILTIN_FALLBACK.to_string()]);
+    out
 }
 
 /// The answer to star, ignore, add, seen, skip and the Undo call.
@@ -233,8 +248,31 @@ pub struct SourcesOut {
     pub struggling: bool,
 }
 
-pub(super) fn source_out(app: &App, source: &SourceRecord) -> SourceOut {
+pub(crate) fn source_snapshot(app: &App, source: &SourceRecord) -> Option<SourceOut> {
+    let rt = app.source_runtime(source.id)?;
     let mut out = SourceOut {
+        id: source.id,
+        kind: source.kind.clone(),
+        name: source.name.clone(),
+        enabled: *rt.enabled.borrow(),
+        ok: false,
+        error: String::new(),
+        level_db: -96.0,
+        silent_seconds: None,
+        removed: source.removed,
+    };
+    if out.enabled && !out.removed {
+        let st = rt.status.lock().unwrap();
+        out.ok = st.ok;
+        out.error = st.error.clone();
+        out.level_db = st.level_db;
+        out.silent_seconds = st.last_audio.map(|t| t.elapsed().as_secs().min(u32::MAX as u64) as u32);
+    }
+    Some(out)
+}
+
+pub(super) fn source_out(app: &App, source: &SourceRecord) -> SourceOut {
+    source_snapshot(app, source).unwrap_or(SourceOut {
         id: source.id,
         kind: source.kind.clone(),
         name: source.name.clone(),
@@ -244,15 +282,20 @@ pub(super) fn source_out(app: &App, source: &SourceRecord) -> SourceOut {
         level_db: -96.0,
         silent_seconds: None,
         removed: source.removed,
-    };
-    if source.id == 1 && source.enabled && !source.removed {
-        let st = app.status.lock().unwrap();
-        out.ok = st.capture_ok;
-        out.error = st.capture_error.clone();
-        out.level_db = st.level_db;
-        out.silent_seconds = st.last_audio.map(|t| t.elapsed().as_secs().min(u32::MAX as u64) as u32);
+    })
+}
+
+/// SB-22: the last scoring time multiplied by the sources against 80% of the
+/// chunk length.
+pub(crate) fn is_struggling(app: &App, enabled: usize) -> bool {
+    if enabled == 0 {
+        return false;
     }
-    out
+    let (ms, chunk) = {
+        let st = app.status.lock().unwrap();
+        (st.last_score_ms, app.cfg().detection.chunk_seconds as u64)
+    };
+    ms.saturating_mul(enabled as u64) * 5 > chunk * 1000 * 4
 }
 
 pub(super) fn build_sources(app: &App) -> Api<SourcesOut> {
@@ -262,12 +305,20 @@ pub(super) fn build_sources(app: &App) -> Api<SourcesOut> {
         .iter()
         .filter(|s| !s.removed)
         .map(|s| source_out(app, s))
-        .collect();
-    Ok(SourcesOut { sources, max_sources: 2, struggling: false })
+        .collect::<Vec<_>>();
+    let enabled = sources.iter().filter(|s| s.enabled).count();
+    let max_sources = app.cfg().detection.max_sources;
+    Ok(SourcesOut { sources, max_sources, struggling: is_struggling(app, enabled) })
 }
 
 pub(super) async fn sources(State(app): S) -> Api<Json<SourcesOut>> {
     Ok(Json(build_sources(&app)?))
+}
+
+/// Turn a microphone on, as the concurrency test does from two tasks at once.
+#[cfg(test)]
+pub(super) async fn set_source_on(app: Arc<App>, id: i64) -> Api<Json<SourceOut>> {
+    set_source(State(app), Path(id), Json(SourceUpdate { enabled: true })).await
 }
 
 #[derive(Deserialize)]
@@ -289,8 +340,24 @@ pub(super) async fn set_source(State(app): S, Path(id): Path<i64>, Json(update):
     if source.removed {
         return Err(not_found("no such microphone"));
     }
+    if update.enabled {
+        // A device listens to at most `detection.max_sources` microphones at
+        // once (SB-6). Counting excludes the one being turned on, so a
+        // repeated "on" for an on source stays allowed.
+        let already = app.db.sources()?.iter().filter(|s| !s.removed && s.enabled && s.id != id).count();
+        let max = app.cfg().detection.max_sources as usize;
+        if already >= max {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                format!("This device can listen to {} microphone{} at once. Turn one off to use this one.", max, if max == 1 { "" } else { "s" }),
+            ));
+        }
+    }
     if !app.db.set_source_enabled(id, update.enabled)? {
         return Err(not_found("no such microphone"));
+    }
+    if let Some(rt) = app.source_runtime(id) {
+        rt.enabled.send_replace(update.enabled);
     }
     if id == 1 {
         app.source1_enabled.send_replace(update.enabled);
@@ -452,7 +519,7 @@ pub(super) fn build_bird_detections(app: &App, sci: &str, limit: u32, offset: u3
     }
     let total = app.db.species_summaries()?.iter().find(|b| b.sci == sci).map(|b| b.count).unwrap_or(0);
     let rows = app.db.bird_detections(sci, limit.clamp(1, 100), offset)?;
-    Ok(BirdDetections { sci: sci.to_string(), total, detections: rows.iter().map(DetectionOut::from).collect() })
+    Ok(BirdDetections { sci: sci.to_string(), total, detections: rows.iter().map(|d| detection_out(app, d)).collect() })
 }
 
 pub(super) async fn bird_detections(State(app): S, Query(q): Query<BirdQuery>) -> Api<Json<BirdDetections>> {
@@ -463,7 +530,7 @@ pub(super) async fn bird_detections(State(app): S, Query(q): Query<BirdQuery>) -
 /// a link or after a reload.
 pub(super) async fn detection(State(app): S, Path(id): Path<i64>) -> Api<Json<DetectionOut>> {
     off_thread(app, move |app| match app.db.detection(id)? {
-        Some(d) => Ok(DetectionOut::from(&d)),
+        Some(d) => Ok(detection_out(app, &d)),
         None => Err(not_found("no such detection")),
     })
     .await
@@ -758,9 +825,9 @@ pub(super) fn build_bird_card(app: &App, sci: &str) -> Api<BirdCard> {
         days: summary.map(|s| s.days).unwrap_or(0),
         first_date: summary.map(|s| s.first_date.clone()),
         last: summary.map(|s| When { date: s.last_date.clone(), time: s.last_time.clone() }),
-        best: best.as_ref().map(DetectionOut::from),
+        best: best.as_ref().map(|d| detection_out(app, d)),
         hours: hours.to_vec(),
-        recent: app.db.bird_detections(sci, 6, 0)?.iter().map(DetectionOut::from).collect(),
+        recent: app.db.bird_detections(sci, 6, 0)?.iter().map(|d| detection_out(app, d)).collect(),
     })
 }
 

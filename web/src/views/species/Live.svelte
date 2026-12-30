@@ -20,7 +20,11 @@
   }
 
   let { status }: { status: Status } = $props();
-  const snapshot = useLoad(() => get<Hearing | null>('/api/hearing'));
+  // The microphone this page watches: the first one that is listening, or the
+  // built-in one. A source picker arrives with the M5 work.
+  const watched = $derived(status.sources.find((s) => s.enabled) ?? status.sources.find((s) => s.id === 1));
+  const watchedId = $derived(watched?.id ?? 1);
+  const snapshot = useLoad(() => get<Hearing | null>(`/api/hearing?source=${watchedId}`), { on: ['hearing'] });
   let latest = $state<Hearing | null>(null);
   $effect(() => on('hearing', (data: Hearing) => (latest = data)));
   let hearing = $derived(latest && (!snapshot.data || latest.ts >= snapshot.data.ts) ? latest : snapshot.data);
@@ -51,7 +55,6 @@
   let audio = $state.raw<AudioContext | null>(null);
   let nextStart = 0;
   let hasAudio = $state(false);
-  let level = $derived(Math.round(status.capture.level_db));
 
   function stop() {
     audio?.close();
@@ -88,14 +91,15 @@
   }
 
   // The socket belongs to the canvas, not to each refresh of device status.
-  function stream(canvas: HTMLCanvasElement) {
+  // It follows the microphone the page is watching.
+  function stream(canvas: HTMLCanvasElement, sourceId: number) {
     let socket: WebSocket;
     let retry: ReturnType<typeof setTimeout>;
     let closed = false;
 
     function connect() {
       const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
-      socket = new WebSocket(`${scheme}://${location.host}/api/live`);
+      socket = new WebSocket(`${scheme}://${location.host}/api/live?source=${sourceId}`);
       socket.binaryType = 'arraybuffer';
       let spectro: LiveSpectrogram | undefined;
       socket.onmessage = (e: MessageEvent<string | ArrayBuffer>) => {
@@ -118,6 +122,13 @@
     }
     connect();
     return {
+      update(next: number) {
+        if (next !== sourceId) {
+          sourceId = next;
+          hasAudio = false;
+          socket.close(); // onclose reconnects to the new source
+        }
+      },
       destroy() {
         closed = true;
         clearTimeout(retry);
@@ -130,12 +141,12 @@
 
 <section class="card pad col live">
   <div class="row">
-    <span class="label grow">Live</span>
+    <span class="label grow">Live{watched && status.sources.length > 1 ? ` · ${watched.name}` : ''}</span>
     {#if status.live}<span class="mono tiny muted">last 15 seconds</span>{/if}
   </div>
   {#if status.live}
     <div class="plot">
-      <canvas use:stream width="450" height="180" aria-label="Live spectrogram"></canvas>
+      <canvas use:stream={watchedId} width="450" height="180" aria-label="Live spectrogram"></canvas>
       {#if !hasAudio}<span class="waiting muted small">Nothing to show.</span>{/if}
       <button class="listen btn" class:on={!!audio} disabled={!hasAudio && !audio} aria-pressed={!!audio} onclick={toggleListen}>
         <Icon name="speaker" size={16} />{audio ? 'Listening' : 'Listen'}
@@ -145,9 +156,9 @@
     <div class="small muted">Live audio is off.</div>
   {/if}
   <div class="row small meter">
-    <span class="muted">Microphone</span>
-    <span class="bar grow"><span style:width={status.capture.ok ? Math.max(0, Math.min(100, (level + 60) / 60 * 100)) + '%' : '0%'}></span></span>
-    <span class="mono">{status.capture.ok ? `${level} dB` : '—'}</span>
+    <span class="muted">{watched?.name ?? 'Microphone'}</span>
+    <span class="bar grow"><span style:width={watched?.ok ? Math.max(0, Math.min(100, ((watched?.level_db ?? -96) + 60) / 60 * 100)) + '%' : '0%'}></span></span>
+    <span class="mono">{watched?.ok ? `${Math.round(watched?.level_db ?? -96)} dB` : '—'}</span>
   </div>
 </section>
 

@@ -123,6 +123,7 @@ pub async fn run(config_path: &Path) -> Result<()> {
 
     if full {
         capture_check(&cfg, &mut r).await;
+        command_source_checks(&cfg, &mut r).await;
     } else {
         r.pass("microphone", "not used (web-only)");
     }
@@ -283,17 +284,16 @@ async fn worker_check(cfg: &Config, r: &mut Report) {
     }
 }
 
-/// Read the microphone for two seconds and report how much arrived and how loud it was.
-async fn capture_check(cfg: &Config, r: &mut Report) {
-    let line = capture::command_line(&cfg.capture);
-    let child = Command::new("sh").arg("-c").arg(&line).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn();
+/// Read one microphone for two seconds and report how much arrived and how loud it was.
+async fn probe_mic(r: &mut Report, label: &str, line: &str, channels: usize) {
+    let child = Command::new("sh").arg("-c").arg(line).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn();
     let mut child = match child {
         Ok(c) => c,
-        Err(e) => return r.fail("microphone", format!("cannot run `{line}`: {e}")),
+        Err(e) => return r.fail(label, format!("cannot run `{line}`: {e}")),
     };
     let mut out = child.stdout.take().unwrap();
     let mut err = child.stderr.take().unwrap();
-    let want = 2 * 48_000 * 2 * cfg.capture.channels as usize;
+    let want = 2 * 48_000 * 2 * channels;
     let mut data = Vec::with_capacity(want);
     let mut buf = vec![0u8; 16 * 1024];
     let read = async {
@@ -311,13 +311,40 @@ async fn capture_check(cfg: &Config, r: &mut Report) {
         let _ = tokio::time::timeout(Duration::from_secs(1), err.read_to_string(&mut text)).await;
         let last = text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no error message");
         let why = if timed_out { "too little audio arrived in 8 s" } else { "the capture command ended early" };
-        return r.fail("microphone", format!("{why} ({} of {want} bytes). `{line}` said: {last}", data.len()));
+        return r.fail(label, format!("{why} ({} of {want} bytes). `{line}` said: {last}", data.len()));
     }
     let peak = data.chunks_exact(2).map(|b| (i16::from_le_bytes([b[0], b[1]]) as i32).abs()).max().unwrap_or(0);
     let db = if peak > 0 { 20.0 * (peak as f32 / 32768.0).log10() } else { -96.0 };
     if peak == 0 {
-        r.warn("microphone", format!("2 s captured from {} but it is digital silence", cfg.capture.device));
+        r.warn(label, "2 s captured but it is digital silence");
     } else {
-        r.pass("microphone", format!("2 s captured from {}, peak {db:.0} dBFS", cfg.capture.device));
+        r.pass(label, format!("2 s captured, peak {db:.0} dBFS"));
+    }
+}
+
+/// The built-in microphone, as before.
+async fn capture_check(cfg: &Config, r: &mut Report) {
+    let line = capture::command_line(&cfg.capture);
+    probe_mic(r, "microphone", &line, cfg.capture.channels as usize).await;
+}
+
+/// The extra command microphones declared for testing (SB-80): one probe each.
+async fn command_source_checks(cfg: &Config, r: &mut Report) {
+    let db = match crate::db::Db::open(&cfg.paths.birds_db, &cfg.shoebill_db(), false, false) {
+        Ok(db) => db,
+        Err(e) => return r.warn("microphones", format!("cannot read {}: {e:#}", cfg.shoebill_db().display())),
+    };
+    let sources = db.sources().unwrap_or_default();
+    let declared: Vec<_> = sources.iter().filter(|s| !s.removed && s.kind == "command").collect();
+    if declared.is_empty() {
+        return;
+    }
+    for s in declared {
+        if !s.enabled {
+            r.warn("microphone", format!("{} (microphone {}) is declared but switched off", s.name, s.id));
+            continue;
+        }
+        let line = s.command.clone();
+        probe_mic(r, &format!("microphone {}: {}", s.id, s.name), &line, s.channels.max(1) as usize).await;
     }
 }

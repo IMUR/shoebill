@@ -33,7 +33,7 @@
     { ...owl, total: 5, hours: hours([0, 1, 22, 23], 2) },
   ];
   const det = (id: number, date: string, time: string, confidence: number): Detection => ({
-    id, date, time, ...finch, confidence, cutoff: 0.7, sens: 1.25, file: 'x.wav', clip: '/clips/none.wav',
+    id, date, time, ...finch, confidence, cutoff: 0.7, sens: 1.25, file: 'x.wav', clip: '/clips/none.wav', heard_by: ['This device\u2019s microphone'],
   });
 
   let tab = $state('activity');

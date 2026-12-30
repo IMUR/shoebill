@@ -16,7 +16,6 @@
     if (source.error || (source.silent_seconds != null && source.silent_seconds >= 10)) return `Not heard for ${formatDuration(source.silent_seconds)}`;
     return 'Starting';
   }
-
   function formatDuration(seconds: number | null): string {
     if (seconds == null) return 'a while';
     if (seconds < 60) return `${seconds} seconds`;
@@ -42,6 +41,9 @@
 </script>
 
 <section class="card pad" aria-label="Microphones">
+  {#if sources.data?.struggling}
+    <div class="dashed warn" role="alert">This device is struggling to keep up.</div>
+  {/if}
   {#if sources.error && !sources.data}
     <div class="empty" role="alert">{sources.error}</div>
   {:else if !sources.data}
@@ -85,4 +87,5 @@
   .switch:disabled { opacity: 0.65; }
   .grow > span { display: block; }
   .detail { padding: 0 0 6px; }
+  .warn { margin-bottom: 10px; padding: 10px 14px; color: var(--amber); border-color: var(--amber); }
 </style>

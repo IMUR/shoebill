@@ -3,7 +3,7 @@
 //! The newer screens (Species, Timeline, Collection, Stats, Local birds) get
 //! their data from `web/screens.rs`, where every response is a named struct.
 
-mod screens;
+pub(crate) mod screens;
 
 use crate::app::{self, App, LIVE_RATE};
 use crate::db::{BirdState, Detection};
@@ -35,6 +35,7 @@ struct Assets;
 
 type S = State<Arc<App>>;
 
+#[derive(Debug)]
 pub struct ApiError(StatusCode, String);
 
 impl IntoResponse for ApiError {
@@ -350,21 +351,30 @@ async fn status(State(app): S) -> Json<Value> {
     let queue = screens::queue_count_off_thread(app.clone()).await;
     let cfg = app.cfg();
     let st = app.status.lock().unwrap().clone();
-    let silent_for = st.last_audio.map(|t| t.elapsed().as_secs());
+    // The capture block keeps its shape and reports source 1 (SB-40).
+    let source1 = app.source_runtime(1);
+    let source1_enabled = source1.as_ref().map(|rt| *rt.enabled.borrow()).unwrap_or(false);
+    let (ok, error, level_db, silent_for) = match &source1 {
+        Some(rt) => {
+            let s = rt.status.lock().unwrap();
+            (s.ok, s.error.clone(), s.level_db, s.last_audio.map(|t| t.elapsed().as_secs()))
+        }
+        None => (false, String::new(), -96.0, None),
+    };
     let (local, species_error, loaded) = {
         let sp = app.species.read().unwrap();
         (sp.local.len(), sp.error.clone(), sp.loaded)
     };
     let full = cfg.capture.enabled;
-    let sources = screens::build_sources(&app).unwrap_or(screens::SourcesOut { sources: Vec::new(), max_sources: 2, struggling: false });
-    let source1_enabled = *app.source1_enabled.borrow();
+    let sources = screens::build_sources(&app).unwrap_or(screens::SourcesOut { sources: Vec::new(), max_sources: cfg.detection.max_sources, struggling: false });
     let capture_enabled = full && source1_enabled;
-    let hearing_audio = capture_enabled && st.capture_ok && silent_for.map(|s| s < 5).unwrap_or(false);
+    let any_enabled = sources.sources.iter().any(|s| s.enabled);
+    let hearing_audio = capture_enabled && ok && silent_for.map(|s| s < 5).unwrap_or(false);
     let listening = hearing_audio && st.worker_ok && loaded;
     let problem = if !capture_enabled {
         String::new()
     } else if !hearing_audio {
-        if st.capture_error.is_empty() { "Waiting for the microphone".to_string() } else { format!("Microphone: {}", st.capture_error) }
+        if error.is_empty() { "Waiting for the microphone".to_string() } else { format!("Microphone: {error}") }
     } else if !st.worker_ok {
         if st.worker_error.is_empty() { "The bird model is still loading".to_string() } else { format!("Bird model: {}", st.worker_error) }
     } else if !loaded {
@@ -372,6 +382,11 @@ async fn status(State(app): S) -> Json<Value> {
     } else {
         String::new()
     };
+    let dropped_by_source: serde_json::Map<String, Value> = app
+        .all_runtimes()
+        .iter()
+        .map(|rt| (rt.id().to_string(), json!(rt.status.lock().unwrap().dropped_chunks)))
+        .collect();
     Json(json!({
         "site": cfg.site.name,
         "version": env!("CARGO_PKG_VERSION"),
@@ -380,15 +395,15 @@ async fn status(State(app): S) -> Json<Value> {
         "problem": problem,
         "place": cfg.location.name,
         "local_species": local,
-        "capture": { "enabled": capture_enabled, "ok": capture_enabled && st.capture_ok, "device": cfg.capture.device,
-                     "error": if capture_enabled { st.capture_error } else { String::new() },
-                     "level_db": st.level_db, "silent_seconds": if capture_enabled { silent_for } else { None } },
+        "capture": { "enabled": capture_enabled, "ok": capture_enabled && ok, "device": cfg.capture.device,
+                     "error": if capture_enabled { error } else { String::new() },
+                     "level_db": level_db, "silent_seconds": if capture_enabled { silent_for } else { None } },
         "sources": sources.sources,
         "worker": { "enabled": cfg.worker.enabled, "ok": st.worker_ok, "runtime": st.worker_runtime, "error": st.worker_error,
                     "last_score_ms": st.last_score_ms, "peak_mb": st.worker_peak_mb, "xnnpack": cfg.worker.xnnpack },
         "pipeline": { "last_chunk": st.last_chunk, "chunks": st.chunks, "dropped_chunks": st.dropped_chunks,
-                      "chunk_seconds": cfg.detection.chunk_seconds },
-        "live": cfg.live.enabled && capture_enabled,
+                      "dropped_by_source": dropped_by_source, "chunk_seconds": cfg.detection.chunk_seconds },
+        "live": cfg.live.enabled && full && any_enabled,
         "https": app.https.load(std::sync::atomic::Ordering::Relaxed),
         "public_url": cfg.server.public_url,
         "today": app::today(),
@@ -931,8 +946,9 @@ async fn system(State(app): S) -> Json<Value> {
     }))
 }
 
-async fn hearing(State(app): S) -> Response {
-    let body = app.last_hearing.lock().unwrap().clone().unwrap_or_else(|| "null".into());
+async fn hearing(State(app): S, Query(q): Query<HearingQuery>) -> Response {
+    let id = q.source.unwrap_or(1);
+    let body = app.last_hearing.lock().unwrap().get(&id).cloned().unwrap_or_else(|| "null".into());
     ([(header::CONTENT_TYPE, "application/json")], body).into_response()
 }
 
@@ -944,16 +960,36 @@ async fn events(State(app): S) -> Sse<impl Stream<Item = Result<Event, Infallibl
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
-async fn live(State(app): S, ws: WebSocketUpgrade) -> Response {
-    ws.on_upgrade(move |socket| live_socket(app, socket))
+#[derive(Deserialize)]
+struct HearingQuery {
+    source: Option<i64>,
 }
 
-async fn live_socket(app: Arc<App>, mut socket: WebSocket) {
-    let hello = json!({ "rate": LIVE_RATE, "format": "s16le", "channels": 1 }).to_string();
+#[derive(Deserialize)]
+struct LiveQuery {
+    source: Option<i64>,
+}
+
+/// The source a live listener will watch. Only that source's audio is
+/// prepared: capture feeds a source's stream only while someone watches it.
+fn live_target(app: &App, source: Option<i64>) -> Result<Arc<crate::app::SourceRuntime>, ApiError> {
+    let id = source.unwrap_or(1);
+    app.source_runtime(id).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no such microphone".into()))
+}
+
+async fn live(State(app): S, ws: WebSocketUpgrade, Query(q): Query<LiveQuery>) -> Response {
+    match live_target(&app, q.source) {
+        Ok(rt) => ws.on_upgrade(move |socket| live_socket(rt, socket)),
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn live_socket(rt: Arc<crate::app::SourceRuntime>, mut socket: WebSocket) {
+    let hello = json!({ "rate": LIVE_RATE, "format": "s16le", "channels": 1, "source": rt.id(), "source_name": rt.record.name }).to_string();
     if socket.send(Message::Text(hello.into())).await.is_err() {
         return;
     }
-    let mut rx = app.live.subscribe();
+    let mut rx = rt.live.subscribe();
     loop {
         tokio::select! {
             frame = rx.recv() => match frame {
@@ -1263,6 +1299,126 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
+    /// SB-6: turning on one more microphone than the device can listen to is
+    /// refused with the plain message. Enabling a source that is already on
+    /// stays allowed.
+    #[tokio::test]
+    async fn more_than_the_limit_is_refused_in_plain_words() {
+        let w = crate::testkit::empty("sources-limit");
+        w.app.cfg.write().unwrap().capture.enabled = true;
+        let basic = base64::engine::general_purpose::STANDARD.encode("fella:pancakes");
+        let auth = [("authorization", format!("Basic {basic}"))];
+        crate::testkit::add_command_source(&w, 2, "Garden", "cmd-a", 1, false);
+        crate::testkit::add_command_source(&w, 3, "Back fence", "cmd-b", 1, false);
+
+        // Two microphones may listen together.
+        let (status, _, body) = send(&w, "PUT", "/api/sources/1", Some(json!({"enabled":true})), &auth).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, _, body) = send(&w, "PUT", "/api/sources/2", Some(json!({"enabled":true})), &auth).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        // Repeating "on" for a source that is on is not a third microphone.
+        let (status, _, body) = send(&w, "PUT", "/api/sources/2", Some(json!({"enabled":true})), &auth).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        // A third is refused, with the plain message on the screen.
+        let (status, _, body) = send(&w, "PUT", "/api/sources/3", Some(json!({"enabled":true})), &auth).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], "This device can listen to 2 microphones at once. Turn one off to use this one.");
+        assert!(!w.app.db.source(3).unwrap().unwrap().enabled);
+        // Turning one off makes room.
+        let _ = send(&w, "PUT", "/api/sources/1", Some(json!({"enabled":false})), &auth).await;
+        let (status, _, body) = send(&w, "PUT", "/api/sources/3", Some(json!({"enabled":true})), &auth).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(w.app.db.source(3).unwrap().unwrap().enabled);
+        assert!(*w.app.source_runtime(3).unwrap().enabled.borrow(), "the runtime switch follows the saved one");
+    }
+
+    /// Two microphones switched on at the same instant: the updates are
+    /// serialized, and only one of them may win.
+    #[tokio::test]
+    async fn concurrent_enables_are_serialized_and_limited() {
+        let w = crate::testkit::empty("sources-race");
+        w.app.cfg.write().unwrap().capture.enabled = true;
+        crate::testkit::add_command_source(&w, 2, "Garden", "cmd-a", 1, false);
+        crate::testkit::add_command_source(&w, 3, "Back fence", "cmd-b", 1, false);
+        let _ = send(&w, "PUT", "/api/sources/1", Some(json!({"enabled":true})), &[]).await;
+        let first_app = w.app.clone();
+        let second_app = w.app.clone();
+        let first = tokio::spawn(async move { screens::set_source_on(first_app, 2).await });
+        let second = tokio::spawn(async move { screens::set_source_on(second_app, 3).await });
+        let (a, b) = tokio::join!(first, second);
+        let outcomes: Vec<bool> = [a.unwrap().is_ok(), b.unwrap().is_ok()].into();
+        assert_eq!(outcomes.iter().filter(|ok| **ok).count(), 1, "only one enable fits beside source 1: {outcomes:?}");
+        let enabled = w.app.db.sources().unwrap().iter().filter(|s| s.enabled).count();
+        assert_eq!(enabled, 2);
+    }
+
+    /// SB-14: the live audio socket names the source it watches, and only a
+    /// source that exists can be watched. Hearing snapshots are kept per
+    /// source (SB-26).
+    #[tokio::test]
+    async fn live_and_hearing_follow_the_asked_source() {
+        let w = crate::testkit::empty("live-source");
+        crate::testkit::add_command_source(&w, 2, "Garden", "cmd-a", 1, true);
+        assert_eq!(live_target(&w.app, None).unwrap().id(), 1, "no source named means source 1");
+        assert_eq!(live_target(&w.app, Some(2)).unwrap().id(), 2);
+        assert_eq!(live_target(&w.app, Some(999)).err().map(|e| e.0), Some(StatusCode::NOT_FOUND));
+
+        let hearing = json!({"source": 2, "ts": "x", "slices": []}).to_string();
+        w.app.last_hearing.lock().unwrap().insert(2, hearing.clone());
+        let (status, _, body) = send(&w, "GET", "/api/hearing?source=2", None, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["source"], 2);
+        let (_, _, body) = send(&w, "GET", "/api/hearing", None, &[]).await;
+        assert!(body.is_null(), "a source with nothing heard yet answers null: {body}");
+    }
+
+    /// SB-42: detection responses name the microphones that heard them.
+    /// A detection saved before microphones were recorded shows the built-in.
+    #[tokio::test]
+    async fn detections_name_their_microphones() {
+        let w = crate::testkit::empty("heard-by");
+        crate::testkit::add_command_source(&w, 2, "Garden", "cmd-a", 1, false);
+        let id = w.app.db.insert_detection(&crate::testkit::det("2026-12-17", "12:00:00", crate::testkit::FINCH, "House Finch", 0.9)).unwrap();
+        w.app.db.link_detection_source(id, 2, 0.88).unwrap();
+        let id2 = w.app.db.insert_detection(&crate::testkit::det("2026-12-17", "12:30:00", crate::testkit::OWL, "Great Horned Owl", 0.8)).unwrap();
+        let (status, _, body) = send(&w, "GET", &format!("/api/detections/{id}"), None, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["heard_by"], json!(["Garden"]));
+        let (_, _, body) = send(&w, "GET", &format!("/api/detections/{id2}"), None, &[]).await;
+        assert_eq!(body["heard_by"], json!(["This device\u{2019}s microphone"]), "no link means the built-in microphone");
+        // A bird's card and its list of detections carry the names too.
+        let (_, _, body) = send(&w, "GET", &format!("/api/birds/detections?sci={}", crate::testkit::FINCH.replace(' ', "%20")), None, &[]).await;
+        assert_eq!(body["detections"][0]["heard_by"], json!(["Garden"]));
+        let (_, _, body) = send(&w, "GET", &format!("/api/birds/card?sci={}", crate::testkit::OWL.replace(' ', "%20")), None, &[]).await;
+        assert_eq!(body["recent"][0]["heard_by"], json!(["This device\u{2019}s microphone"]));
+    }
+
+    /// SB-22: when the scoring time multiplied by the sources passes 80% of
+    /// the chunk, the Microphones page says the device is struggling.
+    #[tokio::test]
+    async fn the_device_says_when_it_cannot_keep_up() {
+        let w = crate::testkit::empty("struggling");
+        w.app.cfg.write().unwrap().capture.enabled = true;
+        crate::testkit::add_command_source(&w, 2, "Garden", "cmd-a", 1, true);
+        let (status, _, _) = send(&w, "PUT", "/api/sources/1", Some(json!({"enabled":true})), &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        let (sources, _) = {
+            let out = screens::build_sources(&w.app).unwrap();
+            let flag = out.struggling;
+            drop(out);
+            let mut st = w.app.status.lock().unwrap();
+            st.last_score_ms = 7_000; // 7 s x 2 = 14 s of the 15 s chunk budget
+            (flag, ())
+        };
+        assert!(!sources, "half the chunk budget is fine");
+        let out = screens::build_sources(&w.app).unwrap();
+        assert!(out.struggling, "14 s of scoring in a 15 s chunk is past 80% of the budget");
+        // one microphone alone does not struggle at the same speed
+        let _ = send(&w, "PUT", "/api/sources/2", Some(json!({"enabled":false})), &[]).await;
+        let out = screens::build_sources(&w.app).unwrap();
+        assert!(!out.struggling, "7 s of one microphone is inside the budget");
+    }
+
     #[tokio::test]
     async fn source_switch_is_unavailable_while_only_showing_saved_detections() {
         let w = owned("sources-web-only");
@@ -1278,10 +1434,11 @@ mod tests {
     async fn intentional_source_off_is_quiet_in_status() {
         let w = crate::testkit::empty("sources-off-status");
         w.app.cfg.write().unwrap().capture.enabled = true;
+        let rt = w.app.source_runtime(1).unwrap();
         {
-            let mut st = w.app.status.lock().unwrap();
-            st.capture_ok = true;
-            st.capture_error = "old failure".into();
+            let mut st = rt.status.lock().unwrap();
+            st.ok = true;
+            st.error = "old failure".into();
             st.last_audio = Some(std::time::Instant::now());
         }
         let (status, _, body) = send(&w, "GET", "/api/status", None, &[]).await;
@@ -1294,6 +1451,53 @@ mod tests {
         assert_eq!(body["sources"][0]["enabled"], false);
         assert_eq!(body["problem"], "");
         assert_eq!(body["listening"], false);
+    }
+
+    /// SB-40: whatever else changes, the `capture` block keeps its keys and
+    /// reports source 1, so nothing breaks part-way through the work.
+    #[tokio::test]
+    async fn status_capture_keeps_its_shape_and_reports_source_one() {
+        let w = crate::testkit::empty("capture-shape");
+        w.app.cfg.write().unwrap().capture.enabled = true;
+        let rt = w.app.source_runtime(1).unwrap();
+        {
+            let mut st = rt.status.lock().unwrap();
+            st.ok = true;
+            st.last_audio = Some(std::time::Instant::now());
+            st.level_db = -31.0;
+        }
+        rt.enabled.send_replace(true);
+        let (status, _, body) = send(&w, "GET", "/api/status", None, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        let capture = body["capture"].as_object().unwrap();
+        let mut keys: Vec<_> = capture.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["device", "enabled", "error", "level_db", "ok", "silent_seconds"]);
+        assert_eq!(capture["enabled"], true);
+        assert_eq!(capture["ok"], true);
+        assert_eq!(capture["level_db"], -31.0, "the block reports source 1's level");
+        assert_eq!(capture["device"], "default", "and source 1's device");
+        // A second microphone running does not leak into the capture block.
+        let second = crate::testkit::add_command_source(&w, 2, "Garden", "exec cat /dev/zero", 1, true);
+        let rt2 = w.app.source_runtime(second).unwrap();
+        rt2.enabled.send_replace(true);
+        {
+            let mut st = rt2.status.lock().unwrap();
+            st.ok = true;
+            st.level_db = -3.0;
+            st.error = "not used here".into();
+        }
+        let (_, _, body) = send(&w, "GET", "/api/status", None, &[]).await;
+        assert_eq!(body["capture"]["level_db"], -31.0);
+        assert_eq!(body["capture"]["error"], "");
+        assert_eq!(body["sources"].as_array().unwrap().len(), 2);
+        // Skipped audio is counted per source beside the total (SB-21).
+        rt2.status.lock().unwrap().dropped_chunks = 4;
+        w.app.status.lock().unwrap().dropped_chunks = 4;
+        let (_, _, body) = send(&w, "GET", "/api/status", None, &[]).await;
+        assert_eq!(body["pipeline"]["dropped_chunks"], 4);
+        assert_eq!(body["pipeline"]["dropped_by_source"]["2"], 4);
+        assert_eq!(body["pipeline"]["dropped_by_source"]["1"], 0);
     }
 
     #[tokio::test]

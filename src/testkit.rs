@@ -6,7 +6,7 @@
 
 use crate::app::App;
 use crate::config::Config;
-use crate::db::{BirdState, Db, NewDetection, Rejection};
+use crate::db::{BirdState, Db, NewDetection, Rejection, SourceRecord};
 use crate::names::Names;
 use crate::seed;
 use std::path::PathBuf;
@@ -147,7 +147,17 @@ pub fn world(tag: &str) -> World {
         ("2026-12-17", "06:30:00", MAGPIE, "Eurasian Magpie", "not_local"),
         ("2026-12-17", "10:00:00", CROW, "American Crow", "ignored"),
     ] {
-        db.insert_rejection(&Rejection { date: date.into(), time: time.into(), sci: sci.into(), com: com.into(), confidence: 0.8, reason: reason.into() }).unwrap();
+        db.insert_rejection(&Rejection { date: date.into(), time: time.into(), sci: sci.into(), com: com.into(), confidence: 0.8, reason: reason.into(), source: None }).unwrap();
     }
     w
+}
+
+/// Register an extra command source on a running world, the way a start-up
+/// with `[[command_sources]]` in its config would. Returns its id.
+pub fn add_command_source(w: &World, id: i64, name: &str, command: &str, channels: u16, enabled: bool) -> i64 {
+    let rec = SourceRecord { id, kind: "command".into(), name: name.into(), enabled, device: String::new(), channels, command: command.into(), removed: false };
+    w.app.db.add_source(&rec).unwrap();
+    let rt = w.app.add_runtime(rec.clone());
+    rt.enabled.send_replace(enabled);
+    id
 }

@@ -45,6 +45,7 @@ USAGE:
   shoebill set section.key=value ... [--config PATH]
                                       change settings in the config file, e.g.
                                       shoebill set capture.enabled=true server.listen=0.0.0.0:80
+  shoebill sources [--config PATH]    list the configured microphones
   shoebill journal-mode wal|delete|show [--config PATH]
                                       change how birds.db is journaled
   shoebill seed-demo --data-dir DIR [--listen ADDR:PORT]
@@ -125,6 +126,7 @@ fn main() {
         "import-birdnet" => import_birdnet(&args),
         "journal-mode" => journal_mode(&args),
         "set" => set(&args),
+        "sources" => sources(&args),
         "seed-demo" => seed_demo(&args),
         "selftest" => selftest(&args),
         "check" => runtime().block_on(check::run(&args.config)),
@@ -238,6 +240,26 @@ fn seed_demo(args: &Args) -> Result<()> {
     Ok(())
 }
 
+/// SB-80: list the microphones shoebill knows about, removed ones included.
+fn sources(args: &Args) -> Result<()> {
+    let cfg = Config::load(&args.config)?;
+    let db = db::Db::open(&cfg.paths.birds_db, &cfg.shoebill_db(), false, false)?;
+    let all = db.sources()?;
+    println!("{} microphone{} ({} may listen at once):", all.len(), if all.len() == 1 { "" } else { "s" }, cfg.detection.max_sources);
+    for s in &all {
+        let state = if s.removed {
+            "removed".to_string()
+        } else if s.enabled {
+            "on".to_string()
+        } else {
+            "off".to_string()
+        };
+        let detail = if s.kind == "command" { format!(", runs a command, {} channel(s)", s.channels) } else { format!(", device '{}'", s.device) };
+        println!("  {}  {}  [{}]{}", s.id, s.name, state, detail);
+    }
+    Ok(())
+}
+
 fn journal_mode(args: &Args) -> Result<()> {
     let cfg = Config::load(&args.config)?;
     let db = db::Db::open(&cfg.paths.birds_db, &cfg.shoebill_db(), false, false)?;
@@ -265,6 +287,7 @@ async fn run(args: &Args) -> Result<()> {
         bail!("{} has no detections table. In web-only mode shoebill needs an existing BirdNET-Pi database", cfg.paths.birds_db.display());
     }
     db.ensure_builtin_source(&cfg.capture)?;
+    db.sync_command_sources(&cfg.command_sources)?;
     let names = names::Names::load(&cfg.paths.model_dir, &cfg.site.language);
     if names.len() == 0 {
         tracing::warn!("no bird names found in {}: names will be scientific only", cfg.paths.model_dir.display());

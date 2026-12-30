@@ -9,7 +9,10 @@
   const log = useLoad(() => get<Activity>('/api/activity'), { on: ['activity', 'detection'] });
   const info = useLoad(() => get<DeviceInfo>('/api/system'), { every: 30000 });
   let system = $derived(info.data);
-  let level = $derived(status?.capture.ok ? Math.round(status.capture.level_db) : null);
+  // The device's own microphone: the first one that is listening, or the
+  // built-in one (SB-51).
+  let mic = $derived(status ? (status.sources.find((s) => s.enabled) ?? status.sources.find((s) => s.id === 1)) : undefined);
+  let level = $derived(mic?.ok ? Math.round(mic.level_db) : null);
   function used(total: number | null, free: number | null) {
     return total && free != null ? `${bytes(total - free)} of ${bytes(total)}` : '—';
   }
@@ -26,11 +29,13 @@
 <div class="panels">
   <section class="card pad">
     <h2 class="label">Device details</h2>
-    <div class="row meter">
-      <span class="muted">Microphone</span>
-      <span class="bar grow"><span style:width={`${level == null ? 0 : Math.max(0, Math.min(100, (level + 60) / 60 * 100))}%`}></span></span>
-      <span class="mono">{level == null ? '—' : `${level} dB`}</span>
-    </div>
+    {#if mic}
+      <div class="row meter">
+        <span class="muted">{mic.name}</span>
+        <span class="bar grow"><span style:width={`${level == null ? 0 : Math.max(0, Math.min(100, (level + 60) / 60 * 100))}%`}></span></span>
+        <span class="mono">{level == null ? '—' : `${level} dB`}</span>
+      </div>
+    {/if}
     {#if system}
       <Field label="Memory in use" value={used(system.memory.total, system.memory.available)} />
       {#if system.disk}<Field label="Storage in use" value={used(system.disk.total, system.disk.free)} />{/if}
@@ -52,7 +57,7 @@
         <Field label="Swap in use" value={used(system.memory.swap_total, system.memory.swap_free)} />
         <Field label="App memory" value={bytes(system.shoebill_rss)} />
         <Field label="Load" value={system.load?.toFixed(2) ?? '—'} />
-        {#if status?.capture.enabled}<Field label="Checks skipped" value={status.pipeline.dropped_chunks} />{/if}
+        {#if status?.mode === 'full'}<Field label="Checks skipped" value={status.pipeline.dropped_chunks} />{/if}
       </details>
     {/if}
   </section>

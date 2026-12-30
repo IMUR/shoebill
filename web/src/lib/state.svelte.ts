@@ -43,14 +43,16 @@ class App {
   queue = $derived(this.status?.queue ?? 0);
   allOff = $derived(this.status?.mode === 'full' && !this.status.capture.enabled && this.status.sources.length > 0 && this.status.sources.every((s) => !s.enabled));
 
-  /**
-   * True when the device should be listening and is not: the `!` on Settings.
-   * A minute's grace after start-up, while the bird model loads.
-   */
+  /** True when the device should be listening and is not: the `!` on Settings.
+   * A minute's grace after start-up, while the bird model loads. Any
+   * microphone that is on counts: unheard for a minute, or complaining. */
   alert = $derived.by(() => {
     const s = this.status;
-    if (!s || this.offline || s.mode !== 'full' || s.listening || !s.capture.enabled || this.allOff) return false;
-    return s.capture.error !== '' || s.worker.error !== '' || s.uptime_seconds > 60;
+    if (!s || this.offline || s.mode !== 'full' || s.listening || this.allOff) return false;
+    const on = s.sources.filter((x) => x.enabled);
+    if (on.length === 0) return false;
+    const mics = on.some((x) => x.error !== '') || on.every((x) => (x.silent_seconds ?? Infinity) >= 60);
+    return mics || s.worker.error !== '' || s.uptime_seconds > 60;
   });
 
   statusText = $derived(

@@ -35,7 +35,14 @@ export interface Status {
     peak_mb: number | null;
     xnnpack: boolean;
   };
-  pipeline: { last_chunk: string; chunks: number; dropped_chunks: number; chunk_seconds: number };
+  pipeline: {
+    last_chunk: string;
+    chunks: number;
+    dropped_chunks: number;
+    /** Skipped checks counted per microphone, beside the total. */
+    dropped_by_source?: Record<string, number>;
+    chunk_seconds: number;
+  };
   live: boolean;
   https: boolean;
   public_url: string;

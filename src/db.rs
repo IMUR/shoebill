@@ -111,6 +111,8 @@ pub struct Rejection {
     pub com: String,
     pub confidence: f64,
     pub reason: String,
+    /// Which microphone heard it. None on rows saved before sources existed.
+    pub source: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -268,6 +270,18 @@ impl Db {
                 state.execute_batch(&format!("ALTER TABLE birds ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0"))?;
             }
         }
+        // Which microphone heard it (SB-33). Rows saved before more than one
+        // microphone could listen have nothing here and count as source 1.
+        for table in ["rejections", "events"] {
+            let mut have: Vec<String> = Vec::new();
+            let mut st = state.prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?;
+            for name in st.query_map([], |r| r.get::<_, String>(0))? {
+                have.push(name?);
+            }
+            if !have.iter().any(|c| c == "source_id") {
+                state.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN source_id INTEGER"))?;
+            }
+        }
         // The new-birds queue starts on the day this version first runs, so an
         // existing database does not open with every bird waiting in it.
         state.execute(
@@ -309,6 +323,28 @@ impl Db {
         Ok(id)
     }
 
+    /// Remember that microphone `source` also heard detection `id` (SB-31).
+    /// A second hearing refreshes that source's confidence.
+    pub fn link_detection_source(&self, id: i64, source: i64, confidence: f64) -> Result<()> {
+        let c = self.state.lock().unwrap();
+        c.execute(
+            "INSERT INTO detection_sources (detection_id, source_id, confidence) VALUES (?1, ?2, ?3)
+             ON CONFLICT(detection_id, source_id) DO UPDATE SET confidence = ?3",
+            params![id, source, confidence],
+        )?;
+        Ok(())
+    }
+
+    /// The microphones that heard a detection, best confidence first (SB-31).
+    /// Empty means it was saved before sources existed: the caller treats it
+    /// as heard by source 1 (SB-32).
+    pub fn detection_heard_by(&self, id: i64) -> Result<Vec<(i64, f64)>> {
+        let c = self.state.lock().unwrap();
+        let mut st = c.prepare("SELECT source_id, confidence FROM detection_sources WHERE detection_id = ?1 ORDER BY confidence DESC, source_id ASC")?;
+        let rows = st.query_map([id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     /// Many rows at once, in one transaction. Used for demo data.
     pub fn insert_detections(&self, rows: &[NewDetection]) -> Result<()> {
         let mut c = self.birds.lock().unwrap();
@@ -346,6 +382,12 @@ impl Db {
     pub fn delete_detection(&self, id: i64) -> Result<bool> {
         let c = self.birds.lock().unwrap();
         let gone = c.execute("DELETE FROM detections WHERE rowid = ?1", [id])? > 0;
+        drop(c);
+        // Deleting the bird deletes who heard it (SB-35).
+        if gone {
+            let c = self.state.lock().unwrap();
+            c.execute("DELETE FROM detection_sources WHERE detection_id = ?1", [id])?;
+        }
         self.summaries_stale.store(true, Ordering::Release);
         Ok(gone)
     }
@@ -437,7 +479,7 @@ impl Db {
 
     // ---- microphones ------------------------------------------------------
 
-    /// Add source 1 once, copying the original capture settings. Later starts
+    /// Add a source with a chosen id (the built-in mic is 1). Later starts
     /// must not overwrite the name, on/off state or anything else saved here.
     pub fn ensure_builtin_source(&self, capture: &crate::config::Capture) -> Result<SourceRecord> {
         let c = self.state.lock().unwrap();
@@ -452,6 +494,20 @@ impl Db {
             source_row,
         )
         .map_err(Into::into)
+    }
+
+    /// Store a source exactly as given. Used when a command source is
+    /// registered and, later, when a birdcall is paired.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn add_source(&self, rec: &SourceRecord) -> Result<()> {
+        let c = self.state.lock().unwrap();
+        c.execute(
+            "INSERT INTO sources (id, kind, name, enabled, device, channels, command, removed)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET kind = ?2, name = ?3, enabled = ?4, device = ?5, channels = ?6, command = ?7, removed = ?8",
+            params![rec.id, rec.kind, rec.name, rec.enabled as i64, rec.device, rec.channels, rec.command, rec.removed as i64],
+        )?;
+        Ok(())
     }
 
     /// All sources, including removed ones whose names old detections still need.
@@ -476,6 +532,81 @@ impl Db {
     pub fn set_source_enabled(&self, id: i64, enabled: bool) -> Result<bool> {
         let c = self.state.lock().unwrap();
         Ok(c.execute("UPDATE sources SET enabled = ?2 WHERE id = ?1 AND removed = 0", params![id, enabled])? > 0)
+    }
+
+    /// Every source's name, removed ones included, so old detections and
+    /// links still show the microphone they were heard on (SB-34).
+    pub fn source_names(&self) -> HashMap<i64, String> {
+        self.sources().unwrap_or_default().into_iter().map(|s| (s.id, s.name)).collect()
+    }
+
+    /// The names of the microphones that heard a detection, best first.
+    /// A detection with no links was heard by source 1 (SB-32).
+    pub fn heard_by(&self, id: i64) -> Result<Vec<String>> {
+        let links = self.detection_heard_by(id)?;
+        if links.is_empty() {
+            return Ok(vec![self.source(1)?.map(|s| s.name).unwrap_or_else(|| "This device\u{2019}s microphone".into())]);
+        }
+        let names = self.source_names();
+        Ok(links.into_iter().map(|(id, _)| names.get(&id).cloned().unwrap_or_else(|| format!("Microphone {id}"))).collect())
+    }
+
+    /// Store the configured `[[command_sources]]` in the sources table, so
+    /// detection links and the Microphones page survive a restart even if the
+    /// config later stops mentioning them (SB-5, SB-34). Entries are matched
+    /// by name; a new one gets the lowest free id from 2 up, in config order,
+    /// so the same config always produces the same rows.
+    pub fn sync_command_sources(&self, wanted: &[crate::config::CommandSource]) -> Result<()> {
+        let mut c = self.state.lock().unwrap();
+        let tx = c.transaction()?;
+        let mut by_name: HashMap<String, i64> = HashMap::new();
+        {
+            let mut st = tx.prepare("SELECT id, name FROM sources WHERE kind = 'command'")?;
+            for row in st.query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i64>(0)?)))?.flatten() {
+                by_name.insert(row.0, row.1);
+            }
+        }
+        let mut used: Vec<i64> = {
+            let mut st = tx.prepare("SELECT id FROM sources")?;
+            let rows = st.query_map([], |r| r.get::<_, i64>(0))?;
+            rows.flatten().collect()
+        };
+        used.sort_unstable();
+        let mut next_id = 2;
+        for want in wanted {
+            let name = want.name.trim();
+            let channels = want.channels.max(1);
+            if let Some(&id) = by_name.get(name) {
+                tx.execute(
+                    "UPDATE sources SET command = ?2, channels = ?3, removed = 0,
+                     enabled = CASE WHEN removed = 1 THEN 1 ELSE enabled END
+                     WHERE id = ?1",
+                    params![id, want.command, channels],
+                )?;
+            } else {
+                while used.contains(&next_id) {
+                    next_id += 1;
+                }
+                tx.execute(
+                    "INSERT INTO sources (id, kind, name, enabled, device, channels, command, removed)
+                     VALUES (?1, 'command', ?2, 1, '', ?3, ?4, 0)",
+                    params![next_id, name, channels, want.command],
+                )?;
+                used.push(next_id);
+                by_name.insert(name.to_string(), next_id);
+                next_id += 1;
+            }
+        }
+        // A command source the config no longer names keeps its row for the
+        // old detections that link to it, but is retired (SB-34).
+        let keep: Vec<String> = wanted.iter().map(|w| w.name.trim().to_string()).collect();
+        for (name, id) in &by_name {
+            if !keep.contains(name) {
+                tx.execute("UPDATE sources SET removed = 1, enabled = 0 WHERE id = ?1 AND kind = 'command'", [id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -508,8 +639,8 @@ impl Db {
     pub fn insert_rejection(&self, r: &Rejection) -> Result<()> {
         let c = self.state.lock().unwrap();
         c.execute(
-            "INSERT INTO rejections (date, time, sci, com, confidence, reason) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![r.date, r.time, r.sci, r.com, r.confidence, r.reason],
+            "INSERT INTO rejections (date, time, sci, com, confidence, reason, source_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![r.date, r.time, r.sci, r.com, r.confidence, r.reason, r.source],
         )?;
         Ok(())
     }
@@ -517,11 +648,19 @@ impl Db {
     pub fn rejections_on(&self, date: &str) -> Result<Vec<Rejection>> {
         let c = self.state.lock().unwrap();
         let mut st = c.prepare(
-            "SELECT date, time, sci, com, confidence, reason FROM rejections WHERE date = ?1 ORDER BY time DESC, id DESC",
+            "SELECT date, time, sci, com, confidence, reason, source_id FROM rejections WHERE date = ?1 ORDER BY time DESC, id DESC",
         )?;
         let rows = st
             .query_map([date], |r| {
-                Ok(Rejection { date: r.get(0)?, time: r.get(1)?, sci: r.get(2)?, com: r.get(3)?, confidence: r.get(4)?, reason: r.get(5)? })
+                Ok(Rejection {
+                    date: r.get(0)?,
+                    time: r.get(1)?,
+                    sci: r.get(2)?,
+                    com: r.get(3)?,
+                    confidence: r.get(4)?,
+                    reason: r.get(5)?,
+                    source: r.get(6)?,
+                })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
@@ -534,9 +673,9 @@ impl Db {
 
     // ---- activity log -----------------------------------------------------
 
-    pub fn log_event(&self, ts: &str, kind: &str, text: &str, detail: &str) {
+    pub fn log_event(&self, ts: &str, kind: &str, text: &str, detail: &str, source: Option<i64>) {
         let c = self.state.lock().unwrap();
-        let _ = c.execute("INSERT INTO events (ts, kind, text, detail) VALUES (?1, ?2, ?3, ?4)", params![ts, kind, text, detail]);
+        let _ = c.execute("INSERT INTO events (ts, kind, text, detail, source_id) VALUES (?1, ?2, ?3, ?4, ?5)", params![ts, kind, text, detail, source]);
         let _ = c.execute("DELETE FROM events WHERE id <= (SELECT MAX(id) FROM events) - 2000", []);
     }
 
@@ -598,6 +737,36 @@ mod tests {
         assert!(!second.enabled, "a restart must preserve the microphone switch");
         assert_eq!((second.device.as_str(), second.channels, second.command.as_str()), ("garden mic", 1, "custom capture"));
         assert_eq!(db.sources().unwrap().len(), 1);
+        // Declared command sources land in the same table, predictably (SB-5).
+        let wanted = vec![
+            crate::config::CommandSource { name: "Test tone".into(), command: "play a tone".into(), channels: 1 },
+            crate::config::CommandSource { name: "Second".into(), command: "play another".into(), channels: 2 },
+        ];
+        db.sync_command_sources(&wanted).unwrap();
+        let all = db.sources().unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[1].id, 2);
+        assert_eq!((all[1].kind.as_str(), all[1].name.as_str(), all[1].command.as_str(), all[1].channels), ("command", "Test tone", "play a tone", 1));
+        assert_eq!((all[2].id, all[2].name.as_str(), all[2].enabled), (3, "Second", true));
+        // The same config again changes nothing: ids and rows are predictable.
+        db.sync_command_sources(&wanted).unwrap();
+        assert_eq!(
+            db.sources().unwrap().iter().map(|s| (s.id, s.name.as_str())).collect::<Vec<_>>(),
+            [(1, "Patio"), (2, "Test tone"), (3, "Second")]
+        );
+        // A change follows the config; a source it no longer names is retired
+        // but keeps its name for the old detections that link to it (SB-34).
+        db.sync_command_sources(&[crate::config::CommandSource { name: "Test tone".into(), command: "new command".into(), channels: 2 }]).unwrap();
+        let all = db.sources().unwrap();
+        let tone = all.iter().find(|s| s.id == 2).unwrap();
+        assert_eq!((tone.command.as_str(), tone.channels), ("new command", 2));
+        let gone = all.iter().find(|s| s.id == 3).unwrap();
+        assert!(gone.removed && !gone.enabled);
+        assert_eq!(gone.name, "Second");
+        // Re-declaring it brings the same row back.
+        db.sync_command_sources(&wanted).unwrap();
+        let back = db.sources().unwrap().into_iter().find(|s| s.id == 3).unwrap();
+        assert!(!back.removed && back.enabled);
         let after: Vec<String> = {
             let c = db.birds.lock().unwrap();
             let mut st = c.prepare("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name").unwrap();
@@ -645,6 +814,63 @@ mod tests {
 
         assert!(db.delete_detection(id).unwrap());
         assert_eq!(db.total_detections(), 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn sources_gain_columns_additively_and_old_rows_count_as_source_one() {
+        let d = temp();
+        let path = d.join("shoebill.db");
+        // A database from before this work: rejections and events without a
+        // source column, then it is added in place (SB-33).
+        {
+            let c = rusqlite::Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE rejections (id INTEGER PRIMARY KEY, date TEXT NOT NULL, time TEXT NOT NULL, sci TEXT NOT NULL, com TEXT NOT NULL, confidence REAL NOT NULL, reason TEXT NOT NULL);
+                 CREATE TABLE events (id INTEGER PRIMARY KEY, ts TEXT NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '');",
+            )
+            .unwrap();
+            c.execute("INSERT INTO rejections (date, time, sci, com, confidence, reason) VALUES ('2026-12-17', '10:00:00', 'Pica pica', 'Eurasian Magpie', 0.8, 'ignored')", []).unwrap();
+            c.execute("INSERT INTO events (ts, kind, text, detail) VALUES ('2026-12-17 10:00:00', 'start', 'started', '')", []).unwrap();
+        }
+        let db = Db::open(&d.join("birds.db"), &path, true, true).unwrap();
+        db.ensure_builtin_source(&crate::config::Capture::default()).unwrap();
+        db.sync_command_sources(&[crate::config::CommandSource { name: "Garden".into(), command: "yes".into(), channels: 1 }]).unwrap();
+        // The old rows read back with no microphone attached.
+        let old = db.rejections_on("2026-12-17").unwrap();
+        assert_eq!(old.len(), 1);
+        assert_eq!(old[0].source, None);
+        let old_event = db.recent_events(1).pop().unwrap();
+        assert_eq!(old_event.kind, "start");
+        // A detection with no links counts as heard by source 1 (SB-32), by
+        // name; removed sources keep their names (SB-34).
+        let id = db
+            .insert_detection(&NewDetection {
+                date: "2026-12-17".into(),
+                time: "11:00:00".into(),
+                sci: "Pica pica".into(),
+                com: "Eurasian Magpie".into(),
+                confidence: 0.9,
+                lat: 0.0,
+                lon: 0.0,
+                cutoff: 0.7,
+                week: 51,
+                sens: 1.25,
+                overlap: 0.0,
+                file: "magpie.wav".into(),
+            })
+            .unwrap();
+        let builtin_name = db.source(1).unwrap().unwrap().name;
+        assert_eq!(db.heard_by(id).unwrap(), vec![builtin_name.clone()]);
+        db.link_detection_source(id, 1, 0.9).unwrap();
+        db.link_detection_source(id, 2, 0.75).unwrap();
+        // A second hearing from the same microphone refreshes its confidence.
+        db.link_detection_source(id, 2, 0.77).unwrap();
+        assert_eq!(db.detection_heard_by(id).unwrap(), [(1, 0.9), (2, 0.77)]);
+        assert_eq!(db.heard_by(id).unwrap(), [builtin_name, "Garden".to_string()]);
+        // Deleting the detection deletes its links (SB-35).
+        assert!(db.delete_detection(id).unwrap());
+        assert_eq!(db.detection_heard_by(id).unwrap(), Vec::<(i64, f64)>::new());
         let _ = std::fs::remove_dir_all(&d);
     }
 }

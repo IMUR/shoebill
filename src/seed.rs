@@ -313,6 +313,7 @@ pub fn write_demo(dir: &Path, today: NaiveDate, now_hour: u32, listen: Option<&s
         com: com.into(),
         confidence: 0.82,
         reason: reason.into(),
+        source: None,
     };
     for r in [
         heard(0, "06:40:10", "Columba livia", "Rock Pigeon", "ignored"),
@@ -325,7 +326,7 @@ pub fn write_demo(dir: &Path, today: NaiveDate, now_hour: u32, listen: Option<&s
         db.insert_rejection(&r)?;
     }
     db.set_meta("queue_since", &day(7))?;
-    db.log_event(&now, "start", "Demo data written", "Every bird here is made up");
+    db.log_event(&now, "start", "Demo data written", "Every bird here is made up", None);
     drop(db);
 
     // Recordings for the last three days: one sound per bird, linked into

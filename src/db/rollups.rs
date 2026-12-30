@@ -561,7 +561,7 @@ mod tests {
     fn rejections_by_bird_and_reason() {
         let (dir, db) = open("rejections");
         for (date, time, reason) in [("2026-12-16", "08:00:00", "not_local"), ("2026-12-17", "06:30:00", "not_local"), ("2026-12-17", "06:31:00", "ignored")] {
-            db.insert_rejection(&Rejection { date: date.into(), time: time.into(), sci: "Pica pica".into(), com: "Eurasian Magpie".into(), confidence: 0.8, reason: reason.into() })
+            db.insert_rejection(&Rejection { date: date.into(), time: time.into(), sci: "Pica pica".into(), com: "Eurasian Magpie".into(), confidence: 0.8, reason: reason.into(), source: None })
                 .unwrap();
         }
         let r = db.rejection_summaries().unwrap();

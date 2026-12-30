@@ -75,6 +75,9 @@
     {/if}
   </div>
   <div class="mono small when">{niceWhen(det.date, det.time, app.today)} · {pct(det.confidence)}</div>
+  {#if det.heard_by?.length}
+    <div class="small muted">{det.heard_by.length === 1 ? `Heard by ${det.heard_by[0]}` : `Heard by ${det.heard_by.slice(0, -1).join(', ')} and ${det.heard_by.at(-1)}`}</div>
+  {/if}
 
   <Spectrogram src={det.clip} {progress} bind:seconds bind:error={clipError} />
   <audio bind:this={audio} src={det.clip} preload="none" onplay={() => (playing = true)} onpause={() => (playing = false)} onended={() => (progress = 0)}></audio>
